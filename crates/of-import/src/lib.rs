@@ -1,0 +1,135 @@
+//! of-import — importers that load external formula datasets into OpenFormula's canonical
+//! SQLite store (`docs/schema.sql`).
+//!
+//! Every source is first exported from SQL Server to delimited text by `tools/sql/export.sh`
+//! (see [`export`] for the format); each importer reads one export directory and writes into
+//! a shared [`Importer`] (one SQLite transaction):
+//!
+//! | module            | dataset                                           | source kind            |
+//! |-------------------|---------------------------------------------------|------------------------|
+//! | [`efb`]           | PPG EFB / FormulaPro `FormulaData`                | `ppg-efb`              |
+//! | [`customers`]     | PPG EFB `CustomerData` (customers, custom formulas)| —                     |
+//! | [`fm_colorpro`]   | X-Rite FM ColorPro brand DBs (`FM_DATA_*`)        | `xrite-fm-colorpro`    |
+//! | [`colordesigner`] | X-Rite ColorDesigner formula books (`FB*.ZIP`)    | `xrite-colordesigner`  |
+//!
+//! Format notes for every dataset: `docs/efb-data-model.md`, `docs/xrite-formats.md`.
+
+pub mod build;
+pub mod cansize;
+pub mod colordesigner;
+pub mod customers;
+pub mod efb;
+pub mod export;
+pub mod fm_colorpro;
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use rusqlite::{params, Transaction};
+
+/// Shared state for one import run: the open transaction plus lookups that later
+/// importers reuse (EFB source ids, swatch colours to borrow).
+pub struct Importer<'t, 'c> {
+    pub tx: &'t Transaction<'c>,
+    /// (label, rows) in import order, for the end-of-run report.
+    pub counts: Vec<(String, usize)>,
+    pub issues: usize,
+    next_source: i64,
+    /// EFB `Source.Id` → OpenFormula `sources.id` (needed by the customer importer).
+    pub efb_sources: HashMap<i64, i64>,
+    /// Colorant code → 0xRRGGBB, learned from datasets that have colorant colours.
+    /// X-Rite FM ColorPro has none, but uses the same PPG tint codes (BX…WX).
+    pub colorant_rgb: HashMap<String, i64>,
+    /// Normalized colour number → 0xRRGGBB from PPG colour standards, so X-Rite colours
+    /// (which carry no RGB) still get a swatch when the same colour number exists.
+    pub color_rgb_by_number: HashMap<String, i64>,
+}
+
+impl<'t, 'c> Importer<'t, 'c> {
+    pub fn new(tx: &'t Transaction<'c>) -> Self {
+        Self {
+            tx,
+            counts: Vec::new(),
+            issues: 0,
+            next_source: 1,
+            efb_sources: HashMap::new(),
+            colorant_rgb: HashMap::new(),
+            color_rgb_by_number: HashMap::new(),
+        }
+    }
+
+    /// Register a dataset and return its new `sources.id`.
+    pub fn add_source(
+        &mut self,
+        kind: &str,
+        name: &str,
+        external_key: Option<&str>,
+        version: Option<&str>,
+        origin: &str,
+    ) -> Result<i64> {
+        let id = self.next_source;
+        self.next_source += 1;
+        self.tx.execute(
+            "INSERT INTO sources (id, kind, name, external_key, version, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, kind, name, external_key, version, origin],
+        )?;
+        Ok(id)
+    }
+
+    pub fn count(&mut self, label: impl Into<String>, n: usize) {
+        let label = label.into();
+        tracing::info!("{label}: {n}");
+        self.counts.push((label, n));
+    }
+
+    pub fn issue(&mut self, source: i64, entity: &str, id: impl ToString, msg: impl Into<String>) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT INTO import_issues (source_id, entity, entity_id, issue) VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![source, entity, id.to_string(), msg.into()])?;
+        self.issues += 1;
+        Ok(())
+    }
+
+    /// Insert/replace a localized label (`labels` table).
+    pub fn label(
+        &self,
+        source: i64,
+        entity: &str,
+        id: i64,
+        language: i64,
+        name: Option<&str>,
+        number: Option<&str>,
+    ) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO labels (source_id, entity, id, language_id, name, number) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![source, entity, id, language, name, number])?;
+        Ok(())
+    }
+
+    /// Swatch for an X-Rite colour number, borrowed from PPG colour standards.
+    pub fn rgb_for_number(&self, number: &str) -> Option<i64> {
+        self.color_rgb_by_number.get(&number_key(number)).copied()
+    }
+
+    /// Fill [`Self::colorant_rgb`] and [`Self::color_rgb_by_number`] from what is imported so far.
+    pub fn learn_swatches(&mut self) -> Result<()> {
+        let mut st = self.tx.prepare("SELECT code, rgb FROM colorants WHERE rgb IS NOT NULL")?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (code, rgb) = row?;
+            self.colorant_rgb.entry(code.trim().to_uppercase()).or_insert(rgb);
+        }
+        let mut st = self.tx.prepare("SELECT number, rgb FROM colors WHERE rgb IS NOT NULL")?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (number, rgb) = row?;
+            self.color_rgb_by_number.entry(number_key(&number)).or_insert(rgb);
+        }
+        Ok(())
+    }
+}
+
+/// Colour numbers are compared case-insensitively with whitespace removed.
+pub fn number_key(number: &str) -> String {
+    number.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_uppercase).collect()
+}

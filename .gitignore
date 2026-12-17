@@ -1,0 +1,16 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Untrusted input data — the original FormulaPro / X-Rite software dumps.
+# Never run anything from in here; it is read-only reference material only.
+/software/
+
+# Scratch extraction dirs (untrusted archive contents)
+/scratch/
+
+# Generated data artifacts (produced by tools/etl, not checked in while large)
+/data/*.sqlite
+/data/*.sqlite-*
+/data/*.sqlit

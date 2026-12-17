@@ -1,0 +1,22 @@
+[package]
+name = "of-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openformula"
+path = "src/main.rs"
+
+[dependencies]
+of-core = { path = "../of-core" }
+of-import = { path = "../of-import" }
+
+anyhow.workspace = true
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# GPUI-CE (community fork of Zed's gpui): the crate's lib name is `gpui`.
+gpui = { package = "gpui-ce", version = "0.3.0" }
+gpui_ce_platform = "0.3.0"
+gpui_ce_elements = "0.3.0"

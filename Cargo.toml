@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/of-core",
+    "crates/of-import",
+    "crates/of-app",
+    "tools/etl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+unicode-normalization = "0.1"

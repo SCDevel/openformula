@@ -1,0 +1,16 @@
+[package]
+name = "etl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "of-etl"
+path = "src/main.rs"
+
+[dependencies]
+of-import = { path = "../../crates/of-import" }
+anyhow.workspace = true
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
