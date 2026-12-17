@@ -377,6 +377,11 @@ impl OpenFormula {
                     }))),
             );
 
+        #[cfg(windows)]
+        let updates = Some(self.render_update_settings(cx));
+        #[cfg(not(windows))]
+        let updates: Option<gpui::Div> = None;
+
         div()
             .id("settings")
             .size_full()
@@ -402,7 +407,8 @@ impl OpenFormula {
                     .child(div().text_xs().text_color(theme::dim()).child(
                         "Customers, saved formulas, My Colors and settings live in this file, separate from the formula library, so imports never touch them.",
                     ))
-                    .child(data),
+                    .child(data)
+                    .children(updates),
             )
     }
 }

@@ -8,6 +8,11 @@ mod icons;
 mod printing;
 mod settings;
 mod theme;
+// Pure update logic; on Linux only its tests use it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update;
+#[cfg(windows)]
+mod update_win;
 mod widgets;
 
 use std::path::PathBuf;
@@ -90,6 +95,11 @@ impl Start {
 }
 
 fn main() {
+    // Before any database or window is opened: the installer reads this.
+    if std::env::args().skip(1).any(|a| a == "--version") {
+        println!("openformula {}", update::VERSION);
+        return;
+    }
     tracing_subscriber::fmt().with_target(false).init();
     let start = Start::parse();
     let db = find_db().and_then(|p| {
@@ -121,7 +131,7 @@ fn main() {
             app_id: Some("openformula".into()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
+        let window = cx.open_window(options, |window, cx| {
             cx.new(|cx| {
                 let mut app = app::OpenFormula::new(db, user, window, cx);
                 app.apply_start(&start, window, cx);
@@ -130,5 +140,9 @@ fn main() {
         })
             .expect("open window");
         cx.activate(true);
+        #[cfg(windows)]
+        window.update(cx, |app, _, cx| app.after_window_shown(cx)).ok();
+        #[cfg(not(windows))]
+        let _ = window;
     });
 }

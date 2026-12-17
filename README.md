@@ -2,7 +2,7 @@
 
 Desktop app for looking up and editing paint formulas. It reads PPG FormulaPro and X-Rite ColorDesigner / FM ColorPro libraries, and keeps your own colours and customers separate so a library rebuild never touches them.
 
-Version 0.1.0. MIT license.
+Version 0.2.0. MIT license.
 
 ## What you can do
 
@@ -23,6 +23,16 @@ Rust stable (see `rust-toolchain.toml`).
 cargo build -p of-app --release
 ./target/release/openformula
 ```
+
+Windows (per-user install, no admin rights):
+
+```powershell
+cargo build --release -p of-app -p of-setup --target x86_64-pc-windows-msvc
+```
+
+Keep `openformula.exe` and `openformula-setup.exe` (in `target\x86_64-pc-windows-msvc\release\`) in the same folder and run `openformula-setup.exe`. It copies the app to `%LOCALAPPDATA%\OpenFormula\`, adds a Start Menu shortcut and starts it (`--no-launch` skips the start, `--force` allows an older version, `--uninstall` removes the program and shortcut but keeps your data). The installed copy checks GitHub for a newer release when it starts and from Settings → Updates; a release needs the app exe as an asset named `openformula-x86_64-pc-windows-msvc.exe`.
+
+Releases: a version bump in the root `Cargo.toml` pushed to `main` builds and publishes release `v<version>` with three files: the Linux binary `openformula-x86_64-unknown-linux-gnu`, the Windows portable exe `openformula-x86_64-pc-windows-msvc.exe`, and the installer zip `openformula-setup-x86_64-pc-windows-msvc.zip` (`openformula.exe` and `openformula-setup.exe` at the zip root). User data and formula libraries are not in the release.
 
 Your data file is separate from the library:
 

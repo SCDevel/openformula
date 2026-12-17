@@ -1,0 +1,192 @@
+name: Release
+
+# Publishes a release only when a push to main changes [workspace.package]
+# version in the root Cargo.toml. Compares the pushed tip with its parent.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+      version: ${{ steps.compare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - id: compare
+        name: Compare workspace version with the previous commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          read_version() {
+            awk '
+              /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+              in_pkg && /^version[[:space:]]*=/ {
+                match($0, /"[^"]*"/)
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                exit
+              }
+            '
+          }
+          new=$(read_version < Cargo.toml)
+          if ! old_toml=$(git show HEAD~1:Cargo.toml); then
+            echo "::error::Cannot read Cargo.toml from HEAD~1; publishing nothing."
+            exit 1
+          fi
+          old=$(printf '%s\n' "$old_toml" | read_version)
+          if [ -z "$new" ]; then
+            echo "::error::No [workspace.package] version in Cargo.toml at HEAD."
+            exit 1
+          fi
+          echo "previous: ${old:-<none>}  current: $new"
+          if [ "$new" != "$old" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "version=$new" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux:
+    needs: version
+    if: needs.version.result == 'success' && needs.version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The openformula binary links against these (see ldd of a local build).
+      - name: Install link libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build
+        run: cargo build --release -p of-app
+
+      - name: Name the binary
+        run: |
+          mkdir -p dist
+          cp target/release/openformula dist/openformula-x86_64-unknown-linux-gnu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-portable
+          path: dist/openformula-x86_64-unknown-linux-gnu
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    if: needs.version.result == 'success' && needs.version.outputs.changed == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release -p of-app -p of-setup
+
+      - name: Package portable exe and installer zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist, pack | Out-Null
+          Copy-Item target\release\openformula.exe dist\openformula-x86_64-pc-windows-msvc.exe
+          Copy-Item target\release\openformula.exe pack\openformula.exe
+          Copy-Item target\release\openformula-setup.exe pack\openformula-setup.exe
+          Compress-Archive -Path pack\openformula.exe, pack\openformula-setup.exe `
+            -DestinationPath dist\openformula-setup-x86_64-pc-windows-msvc.zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$PWD\dist\openformula-setup-x86_64-pc-windows-msvc.zip")
+          $entries = @($zip.Entries | ForEach-Object { $_.FullName }) | Sort-Object
+          $zip.Dispose()
+          Write-Host "zip entries: $($entries -join ', ')"
+          if (($entries -join ',') -ne 'openformula-setup.exe,openformula.exe') {
+            throw "installer zip must hold exactly openformula.exe and openformula-setup.exe at its root"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: dist/openformula-x86_64-pc-windows-msvc.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/openformula-setup-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+
+  release:
+    needs: [version, linux, windows]
+    if: >-
+      always() &&
+      needs.version.result == 'success' &&
+      needs.version.outputs.changed == 'true' &&
+      needs.linux.result == 'success' &&
+      needs.windows.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Check the three release files
+        run: |
+          set -euo pipefail
+          ls -l assets
+          for f in openformula-x86_64-unknown-linux-gnu \
+                   openformula-x86_64-pc-windows-msvc.exe \
+                   openformula-setup-x86_64-pc-windows-msvc.zip; do
+            test -s "assets/$f" || { echo "::error::missing release file $f"; exit 1; }
+          done
+          test "$(ls assets | wc -l)" -eq 3 || { echo "::error::expected exactly three files"; exit 1; }
+
+      - name: Refuse to overwrite an existing tag or release
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists."
+            exit 1
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists."
+            exit 1
+          fi
+
+      - name: Create release
+        run: |
+          set -euo pipefail
+          cat > notes.md <<NOTES
+          OpenFormula $VERSION
+
+          - \`openformula-x86_64-unknown-linux-gnu\`: Linux binary.
+          - \`openformula-x86_64-pc-windows-msvc.exe\`: Windows portable exe (also what the installed app's updater downloads).
+          - \`openformula-setup-x86_64-pc-windows-msvc.zip\`: Windows installer. Unzip, keep \`openformula.exe\` and \`openformula-setup.exe\` together, and run \`openformula-setup.exe\`.
+
+          User data and formula libraries are not included.
+          NOTES
+          gh release create "v$VERSION" \
+            --target "${{ github.sha }}" \
+            --title "OpenFormula $VERSION" \
+            --notes-file notes.md \
+            assets/openformula-x86_64-unknown-linux-gnu \
+            assets/openformula-x86_64-pc-windows-msvc.exe \
+            assets/openformula-setup-x86_64-pc-windows-msvc.zip

@@ -139,6 +139,8 @@ pub struct OpenFormula {
     /// Focus to move to on the next render (set where no `Window` is at hand).
     pub want_focus: Option<FocusHandle>,
     pub focus: FocusHandle,
+    #[cfg(windows)]
+    pub updater: crate::update_win::Updater,
     pub _subs: Vec<Subscription>,
 }
 
@@ -233,6 +235,8 @@ impl OpenFormula {
             pending_submit: false,
             want_focus: None,
             focus,
+            #[cfg(windows)]
+            updater: Default::default(),
             _subs: subs,
         };
         this.refresh_library_info();

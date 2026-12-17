@@ -1,0 +1,10 @@
+[package]
+name = "of-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Per-user Windows installer. Runs asInvoker (no administrator prompt).
+[[bin]]
+name = "openformula-setup"
+path = "src/main.rs"

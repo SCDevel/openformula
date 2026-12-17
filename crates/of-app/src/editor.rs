@@ -39,6 +39,9 @@ pub enum Modal {
     PickCustomer(Box<PickCustomer>),
     Confirm(Confirm),
     Print(Box<PrintPreview>),
+    /// A newer release is ready to install (Windows only).
+    #[cfg(windows)]
+    Update(crate::update::Offer),
 }
 
 // =========================================================================================
@@ -782,6 +785,8 @@ impl OpenFormula {
                 modal_frame("Are you sure?", 440., div().child(text), footer).into_any_element()
             }
             Modal::Print(p) => self.render_print(p, window, cx).into_any_element(),
+            #[cfg(windows)]
+            Modal::Update(o) => self.render_update_modal(o, cx),
         }
     }
 

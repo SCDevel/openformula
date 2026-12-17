@@ -20,3 +20,7 @@ tracing-subscriber = { workspace = true }
 gpui = { package = "gpui-ce", version = "0.3.0" }
 gpui_ce_platform = "0.3.0"
 gpui_ce_elements = "0.3.0"
+
+# Self-update on Windows only (release check and download).
+[target.'cfg(windows)'.dependencies]
+ureq = "2"
