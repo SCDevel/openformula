@@ -9,7 +9,7 @@ use gpui_ce_elements::editable_text::{EditableTextState, TextChanged};
 use of_core::db::Db;
 use of_core::model::kind_label;
 use of_core::print::Paper;
-use of_import::build::{build, is_export_dir, BuildReport};
+use of_import::build::{build, default_roots, find_export_dir, import_problem, is_export_dir, BuildReport};
 
 use crate::app::{input_text, new_input, set_input, OpenFormula, Prefs, KINDS};
 use crate::widgets::*;
@@ -26,7 +26,10 @@ pub struct SettingsPage {
     pub export_dir: Entity<EditableTextState>,
     pub with_customers: bool,
     pub job: Option<Arc<Mutex<ImportJob>>>,
+    /// The library card's one status line.
     pub status: Option<(bool, String)>,
+    /// The customer-file button's own line.
+    pub customer_status: Option<(bool, String)>,
 }
 
 impl SettingsPage {
@@ -43,7 +46,7 @@ impl SettingsPage {
             Some(prefs.export_dir.clone())
         };
         set_input(&export_dir, dir.as_deref().unwrap_or(""), cx);
-        Self { print_header, export_dir, with_customers: true, job: None, status: None }
+        Self { print_header, export_dir, with_customers: true, job: None, status: None, customer_status: None }
     }
 
     pub fn subscriptions(&self, cx: &mut Context<OpenFormula>) -> Vec<Subscription> {
@@ -81,7 +84,7 @@ impl OpenFormula {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose the export folder (with efb/, xcd/, fm/ …)".into()),
+            prompt: Some("Choose a folder that contains efb, customers, xcd, or fm".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -93,16 +96,31 @@ impl OpenFormula {
         .detach();
     }
 
+    fn find_export_dir(&mut self, cx: &mut Context<Self>) {
+        let typed = input_text(&self.settings.export_dir, cx);
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+        self.settings.status = Some(match find_export_dir(&typed, exe_dir.as_deref(), &default_roots()) {
+            Some(p) => {
+                let p = p.display().to_string();
+                set_input(&self.settings.export_dir, &p, cx);
+                (true, format!("Found a formula export at {p}."))
+            }
+            None => (false, "No formula export was found.".into()),
+        });
+        cx.notify();
+    }
+
     pub fn start_library_import(&mut self, cx: &mut Context<Self>) {
         if self.settings.job.is_some() {
             return;
         }
-        let export = PathBuf::from(input_text(&self.settings.export_dir, cx));
-        if !is_export_dir(&export) {
-            self.settings.status = Some((false, format!("{} is not an export folder (needs efb/, customers/, xcd/ or fm/).", export.display())));
+        let typed = input_text(&self.settings.export_dir, cx);
+        if let Some(problem) = import_problem(&typed) {
+            self.settings.status = Some((false, problem.into()));
             cx.notify();
             return;
         }
+        let export = PathBuf::from(typed.trim());
         let target = self.db_path.clone().unwrap_or_else(|| fallback_library_path(self));
         let staging = target.with_file_name("openformula.new.sqlite");
         let job = Arc::new(Mutex::new(ImportJob { progress: "Starting".into(), result: None, started: Instant::now() }));
@@ -177,10 +195,15 @@ impl OpenFormula {
     }
 
     fn import_customers_now(&mut self, cx: &mut Context<Self>) {
+        if self.db.is_none() {
+            self.settings.customer_status = Some((false, "Import library comes first.".into()));
+            cx.notify();
+            return;
+        }
         let (Some(u), Some(db)) = (self.user.as_mut(), self.db.as_ref()) else { return };
         let r = u.import_efb_customers(db);
         if let Some((c, f)) = self.report(r) {
-            self.settings.status = Some((
+            self.settings.customer_status = Some((
                 true,
                 if c + f == 0 {
                     "All FormulaPro customer files are already imported.".into()
@@ -222,7 +245,6 @@ impl OpenFormula {
             let j = j.lock().unwrap();
             format!("{}…  ({:.0} s)", j.progress, j.started.elapsed().as_secs_f64())
         });
-        let export_ok = is_export_dir(std::path::Path::new(&input_text(&st.export_dir, cx)));
 
         // --- libraries ---
         let built = self.db.as_ref().and_then(|d| d.built_at().ok().flatten());
@@ -269,9 +291,9 @@ impl OpenFormula {
         let import = card()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Rebuild the formula library from an export folder"))
             .child(div().text_xs().text_color(theme::dim()).child(
-                "The export folder is written by tools/sql/export.sh from the FormulaPro and X-Rite databases. \
-                 It holds efb/ (PPG FormulaPro), customers/ (FormulaPro customer files), xcd/ (X-Rite ColorDesigner books) \
-                 and fm/ (X-Rite FM ColorPro brands). Your customers and My Colors are kept.",
+                "Choose a folder that contains efb, customers, xcd, or fm, then press Import library. \
+                 Filling in the path does nothing until that button. There is no separate script. \
+                 Find checks that path, the folder around it, the app folder, and on Windows C:\\efb_data and C:\\efb_data\\backups.",
             ))
             .child(
                 div()
@@ -279,11 +301,9 @@ impl OpenFormula {
                     .items_end()
                     .gap_2()
                     .child(field("Export folder", "set-export", &st.export_dir, "/path/to/export").flex_1())
-                    .child(button("set-browse", None, "Browse…", Btn::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browse_export_dir(cx)))),
+                    .child(button("set-browse", None, "Browse…", Btn::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browse_export_dir(cx))))
+                    .child(button("set-find", None, "Find", Btn::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.find_export_dir(cx)))),
             )
-            .children((!export_ok && !input_text(&st.export_dir, cx).is_empty()).then(|| {
-                div().text_xs().text_color(theme::danger()).child("This folder has none of efb/, customers/, xcd/, fm/.")
-            }))
             .child(
                 toggle("set-with-customers", st.with_customers, "Also bring in new FormulaPro customer files", Some("Customers already imported are skipped"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -303,6 +323,7 @@ impl OpenFormula {
                     })
                     .children(running.map(|r| div().text_color(theme::accent()).child(r))),
             )
+            .children(st.status.clone().map(status_line))
             .child(div().h(px(1.)).bg(theme::border()))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("FormulaPro customer files"))
             .child(div().text_xs().text_color(theme::dim()).child(
@@ -315,7 +336,7 @@ impl OpenFormula {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_customers_now(cx))),
                 ),
             )
-            .children(st.status.clone().map(|(ok, msg)| div().text_color(if ok { theme::ok() } else { theme::danger() }).child(msg)));
+            .children(st.customer_status.clone().map(status_line));
 
         // --- display ---
         let display = card().child(
@@ -386,8 +407,12 @@ impl OpenFormula {
             .id("settings")
             .size_full()
             .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
             .child(
                 div()
+                    .w_full()
                     .max_w(px(980.))
                     .p_8()
                     .flex()
@@ -411,4 +436,8 @@ impl OpenFormula {
                     .children(updates),
             )
     }
+}
+
+fn status_line((ok, msg): (bool, String)) -> gpui::Div {
+    div().text_color(if ok { theme::ok() } else { theme::danger() }).child(msg)
 }

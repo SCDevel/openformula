@@ -1,6 +1,7 @@
 //! OpenFormula — paint tint formula lookup (a FormulaPro-style app) on GPUI-CE.
 
 mod app;
+mod aspect;
 mod colors;
 mod customers;
 mod editor;

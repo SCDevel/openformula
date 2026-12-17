@@ -2,7 +2,7 @@
 
 Desktop app for looking up and editing paint formulas. It reads PPG FormulaPro and X-Rite ColorDesigner / FM ColorPro libraries, and keeps your own colours and customers separate so a library rebuild never touches them.
 
-Version 0.2.0. MIT license.
+Version 0.3.0. MIT license.
 
 ## What you can do
 

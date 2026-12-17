@@ -186,6 +186,16 @@ impl OpenFormula {
         let prefs = Prefs::load(user.as_ref());
         let settings = SettingsPage::new(&prefs, cx);
         subs.extend(settings.subscriptions(cx));
+        let mut aspect = crate::aspect::AspectLock::default();
+        subs.push(cx.observe_window_bounds(window, move |_, window, _| {
+            if window.is_maximized() || window.is_fullscreen() {
+                return;
+            }
+            let now = window.viewport_size();
+            if let Some((w, h)) = aspect.on_resize((now.width.as_f32(), now.height.as_f32())) {
+                window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+            }
+        }));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut this = Self {
@@ -641,7 +651,7 @@ impl Render for OpenFormula {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(div().flex_1().min_h_0().child(content))
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(content))
                     .children(self.notice.clone().map(|n| {
                         div()
                             .flex_none()
