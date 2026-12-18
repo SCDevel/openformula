@@ -1,7 +1,7 @@
 //! `openformula-setup`: per-user Windows installer for OpenFormula.
 //!
 //! Copies `openformula.exe` from its own folder to `%LOCALAPPDATA%\OpenFormula\`, writes a
-//! Start Menu shortcut and starts the app. `--no-launch` skips the start, `--force` allows
+//! Start Menu shortcut and a desktop icon, and starts the app. `--no-launch` skips the start, `--force` allows
 //! installing an older version, `--uninstall` removes what setup and the updater put there.
 //! Never touches the user data in `%APPDATA%\OpenFormula\` (`user.sqlite`). No admin rights.
 //! On other systems it only says so.

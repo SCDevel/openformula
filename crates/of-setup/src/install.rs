@@ -3,7 +3,7 @@
 use std::io::{IsTerminal, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::update::{self, InstallPaths, EXE};
@@ -45,8 +45,37 @@ fn install_paths() -> Result<InstallPaths, String> {
     Ok(InstallPaths::new(dir))
 }
 
-fn shortcut_path() -> Result<PathBuf, String> {
+fn start_menu_shortcut() -> Result<PathBuf, String> {
     Ok(env_dir("APPDATA")?.join(r"Microsoft\Windows\Start Menu\Programs\OpenFormula.lnk"))
+}
+
+/// Windows is asked for the desktop folder, because it can be redirected (OneDrive, a network drive).
+fn desktop_shortcut() -> Result<PathBuf, String> {
+    // UTF-8, so user names outside the console's code page survive.
+    let script = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; \
+                  [Environment]::GetFolderPath('Desktop')";
+    let out = powershell(script, &[])?;
+    let dir = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
+    let dir = dir.trim_end_matches(['\r', '\n']);
+    if dir.is_empty() {
+        return Err("Windows did not report a desktop folder".into());
+    }
+    Ok(Path::new(dir).join("OpenFormula.lnk"))
+}
+
+/// Paths travel in environment variables, so no quoting of user names is needed.
+fn powershell(script: &str, env: &[(&str, &Path)]) -> Result<Output, String> {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -134,13 +163,26 @@ fn install(o: &Options) -> Result<(), String> {
         }
     }
 
-    match write_shortcut(&target, &paths.dir) {
-        Ok(lnk) => println!("Start Menu shortcut: {}", lnk.display()),
-        Err(e) => eprintln!("The Start Menu shortcut could not be written: {e}"),
+    // Each shortcut on its own: one that fails does not stop the other or undo the install.
+    let mut places = Vec::new();
+    for (name, place, lnk) in
+        [("Start Menu shortcut", "the Start Menu", start_menu_shortcut()), ("desktop shortcut", "the desktop icon", desktop_shortcut())]
+    {
+        match lnk.and_then(|lnk| write_shortcut(&lnk, &target, &paths.dir).map(|_| lnk)) {
+            Ok(lnk) => {
+                println!("Wrote the {name}: {}", lnk.display());
+                places.push(place);
+            }
+            Err(e) => eprintln!("The {name} could not be written: {e}"),
+        }
     }
 
     if o.no_launch {
-        println!("Installed. Start OpenFormula from the Start Menu.");
+        if places.is_empty() {
+            println!("Installed. Start OpenFormula from {}.", target.display());
+        } else {
+            println!("Installed. Start OpenFormula from {}.", places.join(" or "));
+        }
         return Ok(());
     }
     Command::new(&target)
@@ -155,38 +197,32 @@ fn install(o: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// One Start Menu shortcut through WScript.Shell; rewritten on every run.
-fn write_shortcut(target: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let lnk = shortcut_path()?;
+/// Writes one shortcut (Start Menu or desktop) through WScript.Shell; rewritten on every run.
+fn write_shortcut(lnk: &Path, target: &Path, dir: &Path) -> Result<(), String> {
     if let Some(parent) = lnk.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    // Paths travel in environment variables, so no quoting of user names is needed.
-    let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OF_LNK); \
+    let script = "$ErrorActionPreference = 'Stop'; \
+                  $s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OF_LNK); \
                   $s.TargetPath = $env:OF_TARGET; $s.WorkingDirectory = $env:OF_DIR; \
                   $s.Description = 'OpenFormula'; $s.Save()";
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("OF_LNK", &lnk)
-        .env("OF_TARGET", target)
-        .env("OF_DIR", dir)
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() || !lnk.exists() {
+    let out = powershell(script, &[("OF_LNK", lnk), ("OF_TARGET", target), ("OF_DIR", dir)])?;
+    if !lnk.exists() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(lnk)
+    Ok(())
 }
 
-/// Removes only the program, the updater's files and the shortcut. User data stays.
+/// Removes only the program, the updater's files and the two shortcuts. User data stays.
 fn uninstall() -> Result<(), String> {
     let paths = install_paths()?;
     let mut failed = Vec::new();
     let mut locked = false;
-    let shortcut = shortcut_path()?;
-    for f in paths.owned_files().into_iter().chain([shortcut]) {
+    let start_menu = start_menu_shortcut()?;
+    let desktop = desktop_shortcut()
+        .map_err(|e| eprintln!("The desktop folder was not found, so a desktop shortcut was not removed: {e}"))
+        .ok();
+    for f in paths.owned_files().into_iter().chain([start_menu]).chain(desktop) {
         if !f.exists() {
             continue;
         }

@@ -36,8 +36,8 @@ customers/formulas already imported (by FormulaPro id).
   colorant system (*Change…* lists every library system), the can the amounts are for,
   colorant rows (oz + 48ths; `12`, `12½`, `12 1/2`, `12.5` all work), add colorants from the
   system's palette or by code, job/location (customer formulas), comments.
-* **Settings** — Import (rebuild library from an export folder, in the background; import
-  FormulaPro customer files), Formula libraries (hide a library from search), Display
+* **Settings** — Import (build the library from a folder with the FormulaPro backup or
+  X-Rite files, in the background; import FormulaPro customer files), Formula libraries (hide a library from search), Display
   (fractions on/off), Printing (ticket header, paper, swatch), Your data (path, backup).
 
 Amounts display as fractions by default: shots are rounded to ⅛ (FormulaPro rounding) and

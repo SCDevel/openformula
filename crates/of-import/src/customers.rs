@@ -3,16 +3,15 @@
 //! so they stay readable even when the referenced dataset rows are gone.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use anyhow::Result;
 use of_core::search;
 use rusqlite::params;
 
-use crate::export::Table;
+use crate::export::Tables;
 use crate::Importer;
 
-pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
+pub fn import(imp: &mut Importer, tables: &dyn Tables) -> Result<()> {
     let tx = imp.tx;
 
     let mut customer_key: HashMap<i64, String> = HashMap::new();
@@ -22,7 +21,7 @@ pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     let mut n = 0;
-    for r in Table::load(dir, "Customer", 13)?.rows() {
+    for r in tables.load("Customer", 13)?.rows() {
         let r = r?;
         let key = search::text_key([r.os(1), r.os(2), r.os(3), r.os(4), r.os(7)]);
         customer_key.insert(r.i(0)?, key.clone());
@@ -43,7 +42,7 @@ pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
     )?;
     let mut n = 0;
-    for r in Table::load(dir, "CustomFormula", 21)?.rows() {
+    for r in tables.load("CustomFormula", 21)?.rows() {
         let r = r?;
         let customer = r.oi(1)?;
         let source = r.oi(20)?.and_then(|s| imp.efb_sources.get(&s).copied());
@@ -67,7 +66,7 @@ pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut n = 0;
-    for r in Table::load(dir, "CustomFormulaComponent", 7)?.rows() {
+    for r in tables.load("CustomFormulaComponent", 7)?.rows() {
         let r = r?;
         ins.execute(params![r.i(0)?, r.i(1)?, r.s(3)?, r.s(4)?, r.i(5)?, r.f(6)?])?;
         n += 1;

@@ -9,7 +9,7 @@ use gpui_ce_elements::editable_text::{EditableTextState, TextChanged};
 use of_core::db::Db;
 use of_core::model::kind_label;
 use of_core::print::Paper;
-use of_import::build::{build, default_roots, find_export_dir, import_problem, is_export_dir, BuildReport};
+use of_import::build::{build_shop, customer_backup, default_roots, find_import_dir, import_customer_backup, is_export_dir, recognize, BuildReport};
 
 use crate::app::{input_text, new_input, set_input, OpenFormula, Prefs, KINDS};
 use crate::widgets::*;
@@ -84,7 +84,7 @@ impl OpenFormula {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose a folder that contains efb, customers, xcd, or fm".into()),
+            prompt: Some("Choose the folder with the FormulaPro backup or X-Rite files".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -99,13 +99,16 @@ impl OpenFormula {
     fn find_export_dir(&mut self, cx: &mut Context<Self>) {
         let typed = input_text(&self.settings.export_dir, cx);
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
-        self.settings.status = Some(match find_export_dir(&typed, exe_dir.as_deref(), &default_roots()) {
+        self.settings.status = Some(match find_import_dir(&typed, exe_dir.as_deref(), &default_roots()) {
             Some(p) => {
                 let p = p.display().to_string();
                 set_input(&self.settings.export_dir, &p, cx);
-                (true, format!("Found a formula export at {p}."))
+                match recognize(&p) {
+                    Ok(found) => (true, found.into()),
+                    Err(problem) => (false, problem.into()),
+                }
             }
-            None => (false, "No formula export was found.".into()),
+            None => (false, recognize(&typed).err().unwrap_or_default().into()),
         });
         cx.notify();
     }
@@ -115,19 +118,20 @@ impl OpenFormula {
             return;
         }
         let typed = input_text(&self.settings.export_dir, cx);
-        if let Some(problem) = import_problem(&typed) {
+        if let Err(problem) = recognize(&typed) {
             self.settings.status = Some((false, problem.into()));
             cx.notify();
             return;
         }
-        let export = PathBuf::from(typed.trim());
+        let source = PathBuf::from(typed.trim());
+        let with_customers = self.settings.with_customers;
         let target = self.db_path.clone().unwrap_or_else(|| fallback_library_path(self));
         let staging = target.with_file_name("openformula.new.sqlite");
         let job = Arc::new(Mutex::new(ImportJob { progress: "Starting".into(), result: None, started: Instant::now() }));
         let j2 = job.clone();
         std::thread::spawn(move || {
             let j3 = j2.clone();
-            let r = build(&export, &staging, &move |m| j3.lock().unwrap().progress = m.to_string());
+            let r = build_shop(&source, &staging, with_customers, &move |m| j3.lock().unwrap().progress = m.to_string());
             j2.lock().unwrap().result = Some(r.map_err(|e| format!("{e:#}")));
         });
         self.settings.job = Some(job);
@@ -174,6 +178,9 @@ impl OpenFormula {
                             self.stats.len(),
                             report.seconds
                         );
+                        for note in &report.notes {
+                            msg.push_str(&format!(" {note}"));
+                        }
                         if self.settings.with_customers {
                             if let (Some(u), Some(db)) = (self.user.as_mut(), self.db.as_ref()) {
                                 match u.import_efb_customers(db) {
@@ -200,13 +207,17 @@ impl OpenFormula {
             cx.notify();
             return;
         }
+        let backup = customer_backup(&input_text(&self.settings.export_dir, cx));
         let (Some(u), Some(db)) = (self.user.as_mut(), self.db.as_ref()) else { return };
-        let r = u.import_efb_customers(db);
+        let r = match &backup {
+            Some(bak) => import_customer_backup(bak, db, u),
+            None => u.import_efb_customers(db),
+        };
         if let Some((c, f)) = self.report(r) {
             self.settings.customer_status = Some((
                 true,
                 if c + f == 0 {
-                    "All FormulaPro customer files are already imported.".into()
+                    "No new FormulaPro customer files were found.".into()
                 } else {
                     format!("Imported {c} customers and {f} formulas from FormulaPro.")
                 },
@@ -289,18 +300,18 @@ impl OpenFormula {
 
         // --- import ---
         let import = card()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Rebuild the formula library from an export folder"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Build the formula library"))
             .child(div().text_xs().text_color(theme::dim()).child(
-                "Choose a folder that contains efb, customers, xcd, or fm, then press Import library. \
-                 Filling in the path does nothing until that button. There is no separate script. \
-                 Find checks that path, the folder around it, the app folder, and on Windows C:\\efb_data and C:\\efb_data\\backups.",
+                "Choose the folder with the FormulaPro backup (efb_data\\backups) or the X-Rite files; from Xrite update 2026, choose \
+                 FM COLORPRO/ENGLISH or XRITE COLORDESIGNER, not the top folder. Import library replaces the whole library: \
+                 to have both, put their folders side by side in one folder and choose that.",
             ))
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap_2()
-                    .child(field("Export folder", "set-export", &st.export_dir, "/path/to/export").flex_1())
+                    .child(field("Formula folder", "set-export", &st.export_dir, if cfg!(windows) { r"C:\efb_data\backups" } else { "/path/to/backups" }).flex_1())
                     .child(button("set-browse", None, "Browse…", Btn::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browse_export_dir(cx))))
                     .child(button("set-find", None, "Find", Btn::Secondary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.find_export_dir(cx)))),
             )
@@ -327,8 +338,8 @@ impl OpenFormula {
             .child(div().h(px(1.)).bg(theme::border()))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("FormulaPro customer files"))
             .child(div().text_xs().text_color(theme::dim()).child(
-                "Copies customers and their saved formulas from the formula library into your data. Runs automatically the first time; \
-                 customers already imported are skipped.",
+                "Copies customers and their saved formulas into your data, from the FormulaPro customer backup in the folder above \
+                 or else from the formula library. Customers already imported are skipped.",
             ))
             .child(
                 div().flex().child(

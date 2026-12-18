@@ -1,9 +1,9 @@
 //! of-import — importers that load external formula datasets into OpenFormula's canonical
 //! SQLite store (`docs/schema.sql`).
 //!
-//! Every source is first exported from SQL Server to delimited text by `tools/sql/export.sh`
-//! (see [`export`] for the format); each importer reads one export directory and writes into
-//! a shared [`Importer`] (one SQLite transaction):
+//! Each importer reads one dataset's tables ([`export::Tables`]) and writes into a shared
+//! [`Importer`] (one SQLite transaction). The tables come from the shop's own files ([`shop`],
+//! read by [`mssql_file`]) or from a text export made by `tools/sql/export.sh`:
 //!
 //! | module            | dataset                                           | source kind            |
 //! |-------------------|---------------------------------------------------|------------------------|
@@ -21,6 +21,8 @@ pub mod customers;
 pub mod efb;
 pub mod export;
 pub mod fm_colorpro;
+pub mod mssql_file;
+pub mod shop;
 
 use std::collections::HashMap;
 
@@ -34,6 +36,8 @@ pub struct Importer<'t, 'c> {
     /// (label, rows) in import order, for the end-of-run report.
     pub counts: Vec<(String, usize)>,
     pub issues: usize,
+    /// What was left out, in words for the person.
+    pub notes: Vec<String>,
     next_source: i64,
     /// EFB `Source.Id` → OpenFormula `sources.id` (needed by the customer importer).
     pub efb_sources: HashMap<i64, i64>,
@@ -51,6 +55,7 @@ impl<'t, 'c> Importer<'t, 'c> {
             tx,
             counts: Vec::new(),
             issues: 0,
+            notes: Vec::new(),
             next_source: 1,
             efb_sources: HashMap::new(),
             colorant_rgb: HashMap::new(),
@@ -88,6 +93,23 @@ impl<'t, 'c> Importer<'t, 'c> {
             .execute(params![source, entity, id.to_string(), msg.into()])?;
         self.issues += 1;
         Ok(())
+    }
+
+    /// Import one dataset; on failure take back what it wrote, note it, and go on.
+    pub fn attempt(&mut self, label: &str, import: impl FnOnce(&mut Self) -> Result<()>) -> Result<bool> {
+        let (next_source, counts, issues) = (self.next_source, self.counts.len(), self.issues);
+        self.tx.execute_batch("SAVEPOINT dataset")?;
+        let failed = import(self).err();
+        if let Some(e) = &failed {
+            self.tx.execute_batch("ROLLBACK TO dataset")?;
+            self.next_source = next_source;
+            self.counts.truncate(counts);
+            self.issues = issues;
+            self.issue(0, "dataset", label, format!("{e:#}"))?;
+            self.notes.push(format!("{label} was not imported: {e:#}"));
+        }
+        self.tx.execute_batch("RELEASE dataset")?;
+        Ok(failed.is_none())
     }
 
     /// Insert/replace a localized label (`labels` table).

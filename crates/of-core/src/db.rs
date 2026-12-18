@@ -1,5 +1,6 @@
 //! Read-only query API over the bundled `openformula.sqlite`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -77,6 +78,19 @@ impl Db {
             [id],
             |r| Ok(Source { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, external_key: r.get(3)?, version: r.get(4)? }),
         )?)
+    }
+
+    /// FormulaPro's own source ids → library source ids.
+    pub fn efb_source_ids(&self) -> Result<HashMap<i64, i64>> {
+        let mut st = self.conn.prepare_cached("SELECT id, origin FROM sources WHERE kind = 'ppg-efb'")?;
+        let mut ids = HashMap::new();
+        for row in st.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))? {
+            let (id, origin) = row?;
+            if let Some(efb) = origin.as_deref().and_then(|o| o.strip_prefix("EFB Source ")).and_then(|n| n.parse().ok()) {
+                ids.insert(efb, id);
+            }
+        }
+        Ok(ids)
     }
 
     /// (formula count, colour count) per source — for the home screen.

@@ -9,19 +9,18 @@
 //! can-size ids become power-of-two bits so `available_can_sizes` works like EFB.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use anyhow::{Context, Result};
 use of_core::search;
 use rusqlite::params;
 
-use crate::export::Table;
+use crate::export::Tables;
 use crate::Importer;
 
-pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
+pub fn import(imp: &mut Importer, tables: &dyn Tables) -> Result<()> {
     let tx = imp.tx;
-    let db = dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-    let load = |name: &str, cols: usize| Table::load(dir, name, cols);
+    let db = tables.name();
+    let load = |name: &str, cols: usize| tables.load(name, cols);
 
     let info = load("Database", 3)?;
     let info = info.rows().next().context("MATCHRITEDATABASE is empty")??;

@@ -9,3 +9,6 @@ of-core = { path = "../of-core" }
 anyhow.workspace = true
 rusqlite.workspace = true
 tracing = { workspace = true }
+# Shop files: X-Rite zips, and the 7z archive inside the ColorDesigner updater (read, never run).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+sevenz-rust2 = { version = "0.28", default-features = false }

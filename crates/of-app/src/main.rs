@@ -1,8 +1,13 @@
 //! OpenFormula — paint tint formula lookup (a FormulaPro-style app) on GPUI-CE.
 
+// A GUI program on Windows, so no terminal opens behind the window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod aspect;
 mod colors;
+#[cfg(windows)]
+mod console_win;
 mod customers;
 mod editor;
 mod icons;
@@ -88,19 +93,29 @@ impl Start {
                 "--kind" => s.kind = v,
                 "--color" => s.color = v.and_then(|v| v.parse().ok()),
                 "--product" => s.product = v.and_then(|v| v.parse().ok()),
-                _ => eprintln!("ignoring argument {a:?}"),
+                _ => with_console(|| eprintln!("ignoring argument {a:?}")),
             }
         }
         s
     }
 }
 
+/// Print to the terminal the app was started from; a Windows GUI program has to ask for it.
+fn with_console(print: impl FnOnce()) {
+    #[cfg(windows)]
+    console_win::with_parent_console(print);
+    #[cfg(not(windows))]
+    print();
+}
+
 fn main() {
     // Before any database or window is opened: the installer reads this.
     if std::env::args().skip(1).any(|a| a == "--version") {
-        println!("openformula {}", update::VERSION);
+        with_console(|| println!("openformula {}", update::VERSION));
         return;
     }
+    #[cfg(windows)]
+    console_win::report_fatal_errors();
     tracing_subscriber::fmt().with_target(false).init();
     let start = Start::parse();
     let db = find_db().and_then(|p| {

@@ -1,8 +1,9 @@
 # X-Rite formula data formats (as imported by OpenFormula)
 
-Both X-Rite sources are SQL Server databases. They are attached to the local `openformula-sql`
-container and exported by `tools/sql/export.sh`. Then `of-etl` imports them
-(`crates/of-import/src/{fm_colorpro,colordesigner}.rs`).
+Both X-Rite sources are SQL Server databases. `crates/of-import/src/shop.rs` finds them in the
+shop's zips and update program, `mssql_file.rs` reads their tables, and
+`{fm_colorpro,colordesigner}.rs` import the rows. A text export from the local `openformula-sql`
+container (`tools/sql/export.sh`) gives the same rows.
 
 ## FM ColorPro (`FM_DATA_<Brand>.mdf`, one database per brand)
 

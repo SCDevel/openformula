@@ -181,7 +181,13 @@ impl UserDb {
     /// user database. Already-imported customers/formulas (by FormulaPro id) are skipped.
     /// Returns (customers added, formulas added).
     pub fn import_efb_customers(&mut self, lib: &Db) -> Result<(usize, usize)> {
-        let src = lib.conn();
+        self.import_efb_customers_from(lib, lib)
+    }
+
+    /// The same with the customer files in their own database `from`; `lib` supplies the sources,
+    /// can sizes, tint colours and swatches they refer to.
+    pub fn import_efb_customers_from(&mut self, from: &Db, lib: &Db) -> Result<(usize, usize)> {
+        let src = from.conn();
         let has: bool = src
             .query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'customers'", [], |r| r.get::<_, i64>(0))?
             > 0;
@@ -297,7 +303,8 @@ impl UserDb {
                 }
                 // A swatch from the library colour with the same number, when there is one.
                 if let Some(code) = blank(&f.code) {
-                    f.rgb = src
+                    f.rgb = lib
+                        .conn()
                         .query_row(
                             "SELECT rgb FROM colors WHERE number = ?1 AND rgb IS NOT NULL ORDER BY source_id LIMIT 1",
                             [code],

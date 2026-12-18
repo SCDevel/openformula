@@ -10,14 +10,13 @@
 //! colours (Number + Name); amounts are stored as shots (`amount_uom` = shots per unit).
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use anyhow::{Context, Result};
 use of_core::search;
 use rusqlite::params;
 
 use crate::cansize::parse_volume;
-use crate::export::Table;
+use crate::export::Tables;
 use crate::Importer;
 
 const FRENCH: i64 = 12;
@@ -32,10 +31,10 @@ struct Roles {
     bases: Vec<usize>,
 }
 
-pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
+pub fn import(imp: &mut Importer, tables: &dyn Tables) -> Result<()> {
     let tx = imp.tx;
-    let db = dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-    let load = |name: &str, cols: usize| Table::load(dir, name, cols);
+    let db = tables.name();
+    let load = |name: &str, cols: usize| tables.load(name, cols);
 
     let formulas = load("Formula", 14)?;
     if formulas.rows().next().is_none() {

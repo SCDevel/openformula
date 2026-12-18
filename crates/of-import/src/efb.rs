@@ -4,18 +4,17 @@
 //! systems, colorants and can sizes are global in EFB and are copied into every source.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use anyhow::{Context, Result};
 use of_core::search;
 use rusqlite::params;
 
-use crate::export::Table;
+use crate::export::Tables;
 use crate::Importer;
 
-pub fn import(imp: &mut Importer, dir: &Path) -> Result<()> {
+pub fn import(imp: &mut Importer, tables: &dyn Tables) -> Result<()> {
     let tx = imp.tx;
-    let load = |name: &str, cols: usize| Table::load(dir, name, cols);
+    let load = |name: &str, cols: usize| tables.load(name, cols);
 
     // --- sources & global reference data ---------------------------------------------
     for r in load("Source", 3)?.rows() {
