@@ -1,7 +1,8 @@
 //! `openformula-setup`: per-user Windows installer for OpenFormula.
 //!
-//! Copies `openformula.exe` from its own folder to `%LOCALAPPDATA%\OpenFormula\`, writes a
-//! Start Menu shortcut and a desktop icon, and starts the app. `--no-launch` skips the start, `--force` allows
+//! Copies `openformula.exe` from its own folder to `%LOCALAPPDATA%\OpenFormula\`, writes the
+//! icon, a Start Menu shortcut and a desktop icon, and starts the app. Over an existing install
+//! it replaces all of them and removes what an in-app update left behind. `--no-launch` skips the start, `--force` allows
 //! installing an older version, `--uninstall` removes what setup and the updater put there.
 //! Never touches the user data in `%APPDATA%\OpenFormula\` (`user.sqlite`). No admin rights.
 //! On other systems it only says so.
@@ -11,6 +12,8 @@
 #[path = "../../of-app/src/update.rs"]
 mod update;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod files;
 #[cfg(windows)]
 mod install;
 

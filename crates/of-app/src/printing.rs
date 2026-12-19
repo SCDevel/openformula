@@ -27,6 +27,7 @@ impl PrintPreview {
         PrintOptions {
             header: app.prefs.print_header.clone(),
             paper: self.paper,
+            length_mm: app.prefs.length(self.paper),
             show_swatch: self.show_swatch,
             fractions: app.prefs.fractions,
             date: app.user.as_ref().and_then(|u| u.now_local()),
@@ -98,9 +99,7 @@ impl OpenFormula {
                             p.paper = paper;
                             p.saved_to = None;
                         }
-                        this.prefs.paper = paper;
-                        this.set_pref("print.paper", paper.key());
-                        cx.notify();
+                        this.choose_paper(paper, cx);
                     }),
                 )
             }),
@@ -110,12 +109,15 @@ impl OpenFormula {
             Paper::Receipt80 => 310.,
             Paper::Sheet => 500.,
         };
+        // The chosen length at the preview's scale; a longer ticket makes the paper longer.
+        let length = t.length_mm.map(|mm| mm as f32 * width / p.paper.width_mm() as f32);
         let ink = gpui::rgb(0x111111);
         let grey = gpui::rgb(0x555555);
         let rule = || div().my_1().h(px(1.)).bg(gpui::rgb(0x888888));
         let preview = div().flex().justify_center().p_4().rounded_lg().bg(theme::bg()).child(
             div()
                 .w(px(width))
+                .when_some(length, |d, mm| d.min_h(px(mm)))
                 .px_4()
                 .py_3()
                 .bg(gpui::rgb(0xF4F1EA))
@@ -130,7 +132,7 @@ impl OpenFormula {
                     Line::Title(s) => div().py_1().text_base().font_weight(gpui::FontWeight::BOLD).child(s.clone()),
                     Line::Text(s) => div().child(s.clone()),
                     Line::Small(s) => div().text_color(grey).child(s.clone()),
-                    Line::Field(k, v) => div().flex().child(div().w(px(64.)).flex_none().text_color(grey).child(k.clone())).child(div().flex_1().child(v.clone())),
+                    Line::Field(k, v) => div().flex().child(div().w(px(64.)).flex_none().text_color(grey).child(k.clone())).child(div().flex_1().min_w_0().child(v.clone())),
                     Line::Rule => rule(),
                     Line::TableHead(oz, parts) => div()
                         .flex()
@@ -142,7 +144,7 @@ impl OpenFormula {
                         .flex()
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .child(div().flex_1().child(c.clone()))
+                        .child(div().flex_1().min_w_0().child(c.clone()))
                         .child(div().w(px(40.)).flex().justify_end().child(oz.clone()))
                         .child(div().w(px(80.)).flex().justify_end().child(parts.clone())),
                     Line::Swatch(rgb) => div().my_1().h(px(28.)).rounded_sm().bg(theme::swatch(*rgb)).border_1().border_color(gpui::rgb(0x999999)),

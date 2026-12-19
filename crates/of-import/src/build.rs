@@ -1,6 +1,6 @@
 //! Build a complete formula library (`openformula.sqlite`) from the files a shop has
-//! ([`crate::shop`]) or from a text export. Used by the app's Settings → Import and the `of-etl`
-//! tool.
+//! ([`crate::shop`]) or from a text export, as the `of-etl` tool does, or add one system's
+//! libraries to the file there is ([`add_library`]), as the app's Settings → Import does.
 //!
 //! Layout of the export directory (every part optional):
 //!   efb/        PPG FormulaPro FormulaData
@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use of_core::db::Db;
 use of_core::schema;
 use of_core::userdb::UserDb;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 
 use crate::shop::{self, ShopFiles, ShopTables};
 use crate::{colordesigner, customers, efb, fm_colorpro, Importer};
@@ -43,21 +43,25 @@ impl BuildReport {
 /// Whether `dir` is a text export: one of its parts has the table that part cannot do without.
 /// The folder names alone are not enough, since a shop may keep its own files in a folder `fm`.
 pub fn is_export_dir(dir: &Path) -> bool {
-    let dataset_has = |part: &str, table: &str| subdirs(&dir.join(part)).unwrap_or_default().iter().any(|d| d.join(table).is_file());
     dir.join("efb/Color.txt").is_file()
         || dir.join("customers/Customer.txt").is_file()
-        || dataset_has("xcd", "Database.txt")
-        || dataset_has("fm", "Brand.txt")
+        || dataset_has(dir, "xcd", "Database.txt")
+        || dataset_has(dir, "fm", "Brand.txt")
+}
+
+/// Whether some folder in `dir/part` has the file `table`.
+fn dataset_has(dir: &Path, part: &str, table: &str) -> bool {
+    subdirs(&dir.join(part)).unwrap_or_default().iter().any(|d| d.join(table).is_file())
 }
 
 pub const MSG_CHOOSE: &str = "Choose the folder that contains the FormulaPro backup, an X-Rite zip, or the update program.";
 pub const MSG_NOT_FOUND: &str = "That folder was not found.";
 pub const MSG_NOTHING: &str = "Nothing to import was found in that folder.";
 pub const MSG_DISPENSER: &str = "Those backups are dispenser settings, not the formula library.";
-pub const MSG_CUSTOMERS_ONLY: &str = "That folder has FormulaPro customers but no formulas. Use Import customer files now.";
-pub const MSG_FORMULAPRO: &str = "FormulaPro backup found. Import builds the library from it.";
-pub const MSG_XRITE: &str = "X-Rite formula data found. Import builds the library from it.";
-pub const MSG_EXPORT: &str = "Formula folder found. Import builds the library from it.";
+pub const MSG_CUSTOMERS_ONLY: &str = "That folder has FormulaPro customers but no formulas. Use Import customer files.";
+pub const MSG_FORMULAPRO: &str = "FormulaPro backup found.";
+pub const MSG_XRITE: &str = "X-Rite formula data found.";
+pub const MSG_EXPORT: &str = "Formula folder found.";
 
 /// What the folder `typed` offers Import: `Ok` with what was found, or `Err` with why it cannot
 /// be imported. Only the files in it and in its immediate child folders are looked at.
@@ -96,30 +100,186 @@ pub fn default_roots() -> Vec<PathBuf> {
     }
 }
 
+/// What one import in Settings brings in. Each reads only its own files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum System {
+    FormulaPro,
+    ColorDesigner,
+    FmColorPro,
+    /// The update X-Rite sends out: ColorDesigner update programs and FM ColorPro databases.
+    XriteUpdate,
+}
+
+impl System {
+    pub const ALL: [System; 4] = [System::FormulaPro, System::ColorDesigner, System::FmColorPro, System::XriteUpdate];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            System::FormulaPro => "formulapro",
+            System::ColorDesigner => "colordesigner",
+            System::FmColorPro => "fm-colorpro",
+            System::XriteUpdate => "xrite-update",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            System::FormulaPro => "PPG FormulaPro",
+            System::ColorDesigner => "X-Rite ColorDesigner",
+            System::FmColorPro => "X-Rite FM ColorPro",
+            System::XriteUpdate => "X-Rite update",
+        }
+    }
+
+    /// This system's files in `dir` and the folders in it; with `!children`, in `dir` only.
+    fn files(self, dir: &Path, children: bool) -> ShopFiles {
+        if self == System::XriteUpdate && children {
+            return ShopFiles::scan_update(dir);
+        }
+        let all = ShopFiles::scan(dir, children);
+        let none = ShopFiles::default();
+        match self {
+            System::FormulaPro => ShopFiles { formula_baks: all.formula_baks, ..none },
+            System::ColorDesigner => ShopFiles { books: all.books, ..none },
+            System::FmColorPro => ShopFiles { brands: shop::english_only(&all.brands).unwrap_or(all.brands), ..none },
+            System::XriteUpdate => ShopFiles { updaters: all.updaters, brands: all.brands, ..none },
+        }
+    }
+
+    /// Whether the text export `dir` has this system's tables. An update is never exported.
+    fn in_export(self, dir: &Path) -> bool {
+        match self {
+            System::FormulaPro => dir.join("efb/Color.txt").is_file(),
+            System::ColorDesigner => dataset_has(dir, "xcd", "Database.txt"),
+            System::FmColorPro => dataset_has(dir, "fm", "Brand.txt"),
+            System::XriteUpdate => false,
+        }
+    }
+
+    /// Whether the folder `typed` has something for this import: `Ok` with what was found, or
+    /// `Err` with why it cannot be used.
+    pub fn recognize(self, typed: &str) -> Result<&'static str, &'static str> {
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Err(match self {
+                System::FormulaPro => "Choose the folder that contains the FormulaPro backup.",
+                System::ColorDesigner => "Choose the folder that contains the ColorDesigner formula books (FB*.ZIP).",
+                System::FmColorPro => "Choose the folder that contains the FM ColorPro Database.zip.",
+                System::XriteUpdate => "Choose the X-Rite update folder.",
+            });
+        }
+        let dir = Path::new(typed);
+        if !dir.is_dir() {
+            return Err(MSG_NOT_FOUND);
+        }
+        if self.in_export(dir) || self.files(dir, true).has_formulas() {
+            return Ok(match self {
+                System::FormulaPro => MSG_FORMULAPRO,
+                System::ColorDesigner => "ColorDesigner formula books found.",
+                System::FmColorPro => "FM ColorPro databases found.",
+                System::XriteUpdate => "X-Rite update found.",
+            });
+        }
+        // Say which import the folder is for, when it is another one.
+        let all = ShopFiles::scan(dir, true);
+        Err(match self {
+            System::FormulaPro if !all.customer_baks.is_empty() => MSG_CUSTOMERS_ONLY,
+            System::FormulaPro if all.dispenser_baks => MSG_DISPENSER,
+            System::ColorDesigner | System::FmColorPro if !all.updaters.is_empty() => {
+                "That folder has an X-Rite update. Use the X-Rite update import."
+            }
+            _ => match System::ALL.into_iter().find(|s| *s != self && (s.in_export(dir) || s.files(dir, true).has_formulas())) {
+                Some(System::FormulaPro) => "That folder has FormulaPro data. Use the PPG FormulaPro import.",
+                Some(System::ColorDesigner) => "That folder has ColorDesigner data. Use the X-Rite ColorDesigner import.",
+                Some(System::FmColorPro) => "That folder has FM ColorPro data. Use the X-Rite FM ColorPro import.",
+                Some(System::XriteUpdate) => "That folder has an X-Rite update. Use the X-Rite update import.",
+                None => MSG_NOTHING,
+            },
+        })
+    }
+}
+
+/// The first folder `system` can import from; see [`find_dir`]. FormulaPro's also counts when it
+/// has only customer backups.
+pub fn find_import_dir(system: System, typed: &str, exe_dir: Option<&Path>, roots: &[PathBuf]) -> Option<PathBuf> {
+    let has_shop_files = |dir: &Path, children: bool| {
+        system.files(dir, children).has_formulas()
+            || system == System::FormulaPro && !ShopFiles::scan(dir, children).customer_baks.is_empty()
+    };
+    find_dir(typed, exe_dir, roots, &|d| system.in_export(d), &has_shop_files)
+}
+
 /// The first folder to import from among: `typed` (when not empty), its parent, its immediate
 /// child directories by name, `exe_dir`, then `roots` in order. `typed` also counts when the shop
 /// files are in its child folders, children only as text exports. Nothing deeper or wider is
 /// searched.
-pub fn find_import_dir(typed: &str, exe_dir: Option<&Path>, roots: &[PathBuf]) -> Option<PathBuf> {
-    let has_shop_files = |dir: &Path, children: bool| {
-        let files = ShopFiles::scan(dir, children);
-        files.has_formulas() || !files.customer_baks.is_empty()
-    };
-    let usable = |dir: &Path| is_export_dir(dir) || has_shop_files(dir, false);
+fn find_dir(
+    typed: &str,
+    exe_dir: Option<&Path>,
+    roots: &[PathBuf],
+    is_export: &dyn Fn(&Path) -> bool,
+    has_shop_files: &dyn Fn(&Path, bool) -> bool,
+) -> Option<PathBuf> {
+    let usable = |dir: &Path| is_export(dir) || has_shop_files(dir, false);
     let typed = typed.trim();
     if !typed.is_empty() {
         let p = PathBuf::from(typed);
-        if is_export_dir(&p) || has_shop_files(&p, true) {
+        if is_export(&p) || has_shop_files(&p, true) {
             return Some(p);
         }
         if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty() && usable(d)) {
             return Some(parent.to_path_buf());
         }
-        if let Some(child) = subdirs(&p).unwrap_or_default().into_iter().find(|c| is_export_dir(c)) {
+        if let Some(child) = subdirs(&p).unwrap_or_default().into_iter().find(|c| is_export(c)) {
             return Some(child);
         }
     }
     exe_dir.into_iter().chain(roots.iter().map(PathBuf::as_path)).find(|d| usable(d)).map(Path::to_path_buf)
+}
+
+/// Write to `out` the library `library` with what `system` has in the folder `source` added to
+/// it, or a new library when there is no file `library`. `library` itself is only read, and `out`
+/// is only written when the import succeeds. Data that is already in the library is added again.
+pub fn add_library(system: System, source: &Path, library: &Path, out: &Path, progress: &dyn Fn(&str)) -> Result<BuildReport> {
+    if let Err(problem) = system.recognize(&source.to_string_lossy()) {
+        bail!("{problem}");
+    }
+    write_library(source, library.exists().then_some(library), out, progress, |imp| {
+        let before = imp.next_source;
+        if system.in_export(source) {
+            import_export(imp, source, system, progress)?;
+        } else {
+            import_files(imp, &system.files(source, true), false, progress)?;
+        }
+        if imp.next_source == before {
+            bail!("{}", imp.notes.first().map_or(MSG_NOTHING, String::as_str));
+        }
+        imp.fill_swatches()
+    })
+}
+
+/// Write to `out` the library `library` without the source `id` and its formulas. `library`
+/// itself is only read.
+pub fn remove_library(library: &Path, id: i64, out: &Path) -> Result<()> {
+    write_copy(Some(library), out, false, &|_| {}, |tx| {
+        // Parents go first, so references are not checked here.
+        if tx.execute("DELETE FROM sources WHERE id = ?1", [id])? == 0 {
+            bail!("That library is not in the file any more.");
+        }
+        // The customer files a library can carry stay; they only lose the reference.
+        tx.execute("UPDATE custom_formulas SET source_id = NULL WHERE source_id = ?1", [id])?;
+        let tables: Vec<String> = tx
+            .prepare(
+                "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
+                 WHERE m.type = 'table' AND c.name = 'source_id' AND m.name <> 'custom_formulas'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for table in tables {
+            tx.execute(&format!("DELETE FROM {table} WHERE source_id = ?1"), [id])?;
+        }
+        Ok(())
+    })
 }
 
 /// Build `out` from the folder `source`: a text export, or else the shop's own files.
@@ -132,56 +292,64 @@ pub fn build_shop(source: &Path, out: &Path, with_customers: bool, progress: &dy
     if !files.has_formulas() {
         bail!("{}", recognize(&source.to_string_lossy()).err().unwrap_or(MSG_NOTHING));
     }
-    write_library(source, out, progress, |imp| {
-        // One database is open at a time; they can be large.
-        if let Some(bak) = shop::newest(&files.formula_baks) {
-            progress("PPG FormulaPro formulas");
-            efb::import(imp, &ShopTables::open_bak(bak)?)?;
-        }
-        if let Some(bak) = shop::newest(&files.customer_baks).filter(|_| with_customers) {
-            progress("PPG FormulaPro customer files");
-            imp.attempt("FormulaPro customers", |imp| customers::import(imp, &ShopTables::open_bak(bak)?))?;
-        }
-        imp.learn_swatches()?;
-        if !files.books.is_empty() || !files.updaters.is_empty() {
-            progress("X-Rite ColorDesigner");
-        }
-        let (books, notes) = shop::books(&files);
-        imp.notes.extend(notes);
-        for b in books {
-            let label = format!("X-Rite ColorDesigner {}", b.label);
-            progress(&label);
-            imp.attempt(&label, |imp| colordesigner::import(imp, &b.open()?))?;
-        }
-        imp.learn_swatches()?;
-        let (brands, notes) = shop::brands(&files);
-        imp.notes.extend(notes);
-        for b in brands {
-            let label = format!("X-Rite FM ColorPro {}", b.label);
-            progress(&label);
-            imp.attempt(&label, |imp| fm_colorpro::import(imp, &b.open()?))?;
-        }
-        let sources: i64 = imp.tx.query_row("SELECT count(*) FROM sources", [], |r| r.get(0))?;
-        if sources == 0 {
+    write_library(source, None, out, progress, |imp| {
+        import_files(imp, &files, with_customers, progress)?;
+        if imp.next_source == 1 {
             bail!("{}", imp.notes.first().map_or(MSG_NOTHING, String::as_str));
         }
         Ok(())
     })
 }
 
-/// The newest FormulaPro customer backup in the folder `typed`, unless it is a text export.
-pub fn customer_backup(typed: &str) -> Option<PathBuf> {
+/// Import everything in `files`. One database is open at a time; they can be large.
+fn import_files(imp: &mut Importer, files: &ShopFiles, with_customers: bool, progress: &dyn Fn(&str)) -> Result<()> {
+    if let Some(bak) = shop::newest(&files.formula_baks) {
+        progress("PPG FormulaPro formulas");
+        efb::import(imp, &ShopTables::open_bak(bak)?)?;
+    }
+    if let Some(bak) = shop::newest(&files.customer_baks).filter(|_| with_customers) {
+        progress("PPG FormulaPro customer files");
+        imp.attempt("FormulaPro customers", |imp| customers::import(imp, &ShopTables::open_bak(bak)?))?;
+    }
+    imp.learn_swatches()?;
+    if !files.books.is_empty() || !files.updaters.is_empty() {
+        progress("X-Rite ColorDesigner");
+    }
+    let (books, notes) = shop::books(files);
+    imp.notes.extend(notes);
+    for b in books {
+        let label = format!("X-Rite ColorDesigner {}", b.label);
+        progress(&label);
+        imp.attempt(&label, |imp| colordesigner::import(imp, &b.open()?))?;
+    }
+    imp.learn_swatches()?;
+    let (brands, notes) = shop::brands(files);
+    imp.notes.extend(notes);
+    for b in brands {
+        let label = format!("X-Rite FM ColorPro {}", b.label);
+        progress(&label);
+        imp.attempt(&label, |imp| fm_colorpro::import(imp, &b.open()?))?;
+    }
+    Ok(())
+}
+
+/// The FormulaPro customer files in the folder `typed`: the `customers` part of a text export, or
+/// else the newest customer backup.
+pub fn customer_files(typed: &str) -> Option<PathBuf> {
     let dir = Path::new(typed.trim());
-    if typed.trim().is_empty() || is_export_dir(dir) {
+    if typed.trim().is_empty() {
         return None;
+    }
+    if is_export_dir(dir) {
+        return Some(dir.join("customers")).filter(|d| d.join("Customer.txt").is_file());
     }
     shop::newest(&ShopFiles::scan(dir, true).customer_baks).cloned()
 }
 
-/// Copy new customers and custom formulas from the FormulaPro backup `bak` into the user's data.
-/// `lib` supplies what the backup only refers to (can sizes, tint colours). Returns (customers
+/// Copy new customers and custom formulas from `files` ([`customer_files`]) into the user's data.
+/// `lib` supplies what they only refer to (can sizes, tint colours). Returns (customers
 /// added, formulas added).
-pub fn import_customer_backup(bak: &Path, lib: &Db, user: &mut UserDb) -> Result<(usize, usize)> {
+pub fn import_customer_files(files: &Path, lib: &Db, user: &mut UserDb) -> Result<(usize, usize)> {
     // The importer fills a library; give it an empty one beside the user's data for the moment.
     let tmp = user.path().with_file_name("customers.sqlite.tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -192,7 +360,11 @@ pub fn import_customer_backup(bak: &Path, lib: &Db, user: &mut UserDb) -> Result
         let tx = conn.transaction()?;
         let mut imp = Importer::new(&tx);
         imp.efb_sources = lib.efb_source_ids()?;
-        customers::import(&mut imp, &ShopTables::open_bak(bak)?)?;
+        if files.is_dir() {
+            customers::import(&mut imp, &files.to_path_buf())?;
+        } else {
+            customers::import(&mut imp, &ShopTables::open_bak(files)?)?;
+        }
         drop(imp);
         tx.commit()?;
         drop(conn);
@@ -207,75 +379,113 @@ pub fn build(export: &Path, out: &Path, progress: &dyn Fn(&str)) -> Result<Build
     if !is_export_dir(export) {
         bail!("{} has none of efb, customers, xcd, or fm — not an export folder", export.display());
     }
-    write_library(export, out, progress, |imp| {
-        if export.join("efb").is_dir() {
-            progress("PPG FormulaPro formulas");
-            efb::import(imp, &export.join("efb")).context("efb")?;
-        }
+    write_library(export, None, out, progress, |imp| {
+        // Customers refer to the FormulaPro sources by the numbers they were just given.
+        import_export(imp, export, System::FormulaPro, progress)?;
         if export.join("customers").is_dir() {
             progress("PPG FormulaPro customer files");
             customers::import(imp, &export.join("customers")).context("customers")?;
         }
-        imp.learn_swatches()?;
-        for dir in subdirs(&export.join("xcd"))? {
-            progress(&format!("X-Rite ColorDesigner {}", dir.file_name().unwrap_or_default().to_string_lossy()));
-            colordesigner::import(imp, &dir).with_context(|| dir.display().to_string())?;
-        }
-        imp.learn_swatches()?;
-        for dir in subdirs(&export.join("fm"))? {
-            progress(&format!("X-Rite FM ColorPro {}", dir.file_name().unwrap_or_default().to_string_lossy()));
-            fm_colorpro::import(imp, &dir).with_context(|| dir.display().to_string())?;
-        }
-        Ok(())
+        import_export(imp, export, System::ColorDesigner, progress)?;
+        import_export(imp, export, System::FmColorPro, progress)
     })
 }
 
-/// Run `import` on an empty library. It is written to `out` + ".tmp" and renamed over `out` only
-/// when complete.
+/// Import one system's part of the text export `export`, if it is there.
+fn import_export(imp: &mut Importer, export: &Path, system: System, progress: &dyn Fn(&str)) -> Result<()> {
+    let name = |dir: &Path| dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    imp.learn_swatches()?;
+    match system {
+        System::FormulaPro if export.join("efb").is_dir() => {
+            progress("PPG FormulaPro formulas");
+            efb::import(imp, &export.join("efb")).context("efb")?;
+        }
+        System::ColorDesigner => {
+            for dir in subdirs(&export.join("xcd"))? {
+                progress(&format!("X-Rite ColorDesigner {}", name(&dir)));
+                colordesigner::import(imp, &dir).with_context(|| dir.display().to_string())?;
+            }
+        }
+        System::FmColorPro => {
+            for dir in subdirs(&export.join("fm"))? {
+                progress(&format!("X-Rite FM ColorPro {}", name(&dir)));
+                fm_colorpro::import(imp, &dir).with_context(|| dir.display().to_string())?;
+            }
+        }
+        System::FormulaPro | System::XriteUpdate => {}
+    }
+    Ok(())
+}
+
+/// Run `import` on a copy of the library `base`, or on an empty one, and write the result to `out`.
 fn write_library(
     source: &Path,
+    base: Option<&Path>,
     out: &Path,
     progress: &dyn Fn(&str),
     import: impl FnOnce(&mut Importer) -> Result<()>,
 ) -> Result<BuildReport> {
     let started = Instant::now();
+    let (counts, issues, notes) = write_copy(base, out, true, progress, |tx| {
+        let mut imp = Importer::adding(tx)?;
+        import(&mut imp)?;
+        for (k, v) in [
+            ("schema_version", schema::VERSION.to_string()),
+            ("etl_version", env!("CARGO_PKG_VERSION").to_string()),
+            ("export_dir", source.display().to_string()),
+        ] {
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![k, v])?;
+        }
+        Ok((imp.counts, imp.issues, imp.notes))
+    })?;
+    Ok(BuildReport { counts, issues, notes, bytes: std::fs::metadata(out)?.len(), seconds: started.elapsed().as_secs_f64() })
+}
+
+/// Change a copy of the library `base`, or an empty one. It is written to `out` + ".tmp" and
+/// renamed over `out` only when complete. `foreign_keys` says whether SQLite checks references.
+fn write_copy<T>(
+    base: Option<&Path>,
+    out: &Path,
+    foreign_keys: bool,
+    progress: &dyn Fn(&str),
+    change: impl FnOnce(&Transaction) -> Result<T>,
+) -> Result<T> {
     let tmp = out.with_extension("sqlite.tmp");
     let _ = std::fs::remove_file(&tmp);
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut conn = Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    // A failed dataset is rolled back on its own, which needs a journal.
-    conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF;")?;
-    conn.execute_batch(schema::SQL).context("apply schema")?;
-
-    let tx = conn.transaction()?;
-    let (counts, issues, notes) = {
-        let mut imp = Importer::new(&tx);
-        if let Err(e) = import(&mut imp) {
-            drop(imp);
-            drop(tx);
-            drop(conn);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+    let result = (|| {
+        if let Some(base) = base {
+            let version = Db::open(base).and_then(|db| db.meta("schema_version"));
+            let version = version.with_context(|| format!("{} is not a formula library", base.display()))?;
+            if version != Some(schema::VERSION.to_string()) {
+                bail!("{} was made by another version of OpenFormula. Move that file away to start a new library.", base.display());
+            }
+            std::fs::copy(base, &tmp).with_context(|| format!("copy {}", base.display()))?;
         }
-        for (k, v) in [
-            ("schema_version", schema::VERSION.to_string()),
-            ("etl_version", env!("CARGO_PKG_VERSION").to_string()),
-            ("built_at_unix", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs().to_string()),
-            ("export_dir", source.display().to_string()),
-        ] {
-            tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![k, v])?;
+        let mut conn = Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        // A failed dataset is rolled back on its own, which needs a journal.
+        conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;")?;
+        if base.is_none() {
+            conn.execute_batch(schema::SQL).context("apply schema")?;
         }
-        (imp.counts, imp.issues, imp.notes)
-    };
-    tx.commit()?;
-
-    progress("Optimizing");
-    conn.execute_batch("ANALYZE; VACUUM;")?;
-    drop(conn);
-    std::fs::rename(&tmp, out).with_context(|| format!("replace {}", out.display()))?;
-    Ok(BuildReport { counts, issues, notes, bytes: std::fs::metadata(out)?.len(), seconds: started.elapsed().as_secs_f64() })
+        conn.pragma_update(None, "foreign_keys", foreign_keys)?;
+        let tx = conn.transaction()?;
+        let value = change(&tx)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs().to_string();
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('built_at_unix', ?1)", [now])?;
+        tx.commit()?;
+        progress("Optimizing");
+        conn.execute_batch("ANALYZE; VACUUM;")?;
+        drop(conn);
+        std::fs::rename(&tmp, out).with_context(|| format!("replace {}", out.display()))?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -307,12 +517,20 @@ mod tests {
         p.display().to_string()
     }
 
+    /// The search order, with every kind of folder counting.
+    fn find_any(typed: &str, exe_dir: Option<&Path>, roots: &[PathBuf]) -> Option<PathBuf> {
+        find_dir(typed, exe_dir, roots, &is_export_dir, &|dir, children| {
+            let files = ShopFiles::scan(dir, children);
+            files.has_formulas() || !files.customer_baks.is_empty()
+        })
+    }
+
     #[test]
     fn typed_path_wins() {
         let t = tmp("typed");
         part(&t.join("x/efb"));
         part(&t.join("fm")); // the parent is an export too
-        assert_eq!(find_import_dir(&s(&t.join("x")), None, &[]), Some(t.join("x")));
+        assert_eq!(find_any(&s(&t.join("x")), None, &[]), Some(t.join("x")));
     }
 
     #[test]
@@ -320,13 +538,13 @@ mod tests {
         let t = tmp("parent");
         part(&t.join("xcd"));
         part(&t.join("x/a/efb"));
-        assert_eq!(find_import_dir(&s(&t.join("x")), None, &[]), Some(t.clone()));
+        assert_eq!(find_any(&s(&t.join("x")), None, &[]), Some(t.clone()));
 
         let t = tmp("child");
         part(&t.join("x/b/efb"));
         part(&t.join("x/a/fm"));
         part(&t.join("x/c/customers"));
-        assert_eq!(find_import_dir(&s(&t.join("x")), None, &[]), Some(t.join("x/a")));
+        assert_eq!(find_any(&s(&t.join("x")), None, &[]), Some(t.join("x/a")));
     }
 
     #[test]
@@ -334,7 +552,7 @@ mod tests {
         let t = tmp("deep");
         part(&t.join("x/a/deeper/efb"));
         part(&t.join("sibling/efb"));
-        assert_eq!(find_import_dir(&s(&t.join("x")), None, &[]), None);
+        assert_eq!(find_any(&s(&t.join("x")), None, &[]), None);
     }
 
     #[test]
@@ -346,19 +564,19 @@ mod tests {
         part(&t.join("x/a/efb"));
         let roots = [t.join("missing"), t.join("root1"), t.join("root2")];
         // The typed path's child is found before the exe folder.
-        assert_eq!(find_import_dir(&s(&t.join("x")), Some(&t.join("exe")), &roots), Some(t.join("x/a")));
+        assert_eq!(find_any(&s(&t.join("x")), Some(&t.join("exe")), &roots), Some(t.join("x/a")));
         // Empty field: exe folder first, then the roots in order (a missing one is skipped).
-        assert_eq!(find_import_dir("", Some(&t.join("exe")), &roots), Some(t.join("exe")));
-        assert_eq!(find_import_dir("  ", Some(&t.join("nope")), &roots), Some(t.join("root1")));
-        assert_eq!(find_import_dir("", None, &roots[..1]), None);
+        assert_eq!(find_any("", Some(&t.join("exe")), &roots), Some(t.join("exe")));
+        assert_eq!(find_any("  ", Some(&t.join("nope")), &roots), Some(t.join("root1")));
+        assert_eq!(find_any("", None, &roots[..1]), None);
     }
 
     #[test]
     fn no_match_is_none() {
         let t = tmp("none");
         mk(&t.join("x/other"));
-        assert_eq!(find_import_dir(&s(&t.join("x")), Some(&t), &[]), None);
-        assert_eq!(find_import_dir(&s(&t.join("does-not-exist")), None, &[]), None);
+        assert_eq!(find_any(&s(&t.join("x")), Some(&t), &[]), None);
+        assert_eq!(find_any(&s(&t.join("does-not-exist")), None, &[]), None);
     }
 
     /// Make `dir` a part of a text export, as its name says.
@@ -431,12 +649,12 @@ mod tests {
         put(&t.join("y/a/deeper/FormulaData.bak"), TAPE);
         assert_eq!(recognize(&s(&t.join("x"))), Ok(MSG_FORMULAPRO));
         assert_eq!(recognize(&s(&t.join("y"))), Err(MSG_NOTHING));
-        assert_eq!(find_import_dir(&s(&t.join("x")), None, &[]), Some(t.join("x")));
+        assert_eq!(find_any(&s(&t.join("x")), None, &[]), Some(t.join("x")));
         // A grandchild is not found, and neither is the parent's other child.
-        assert_eq!(find_import_dir(&s(&t.join("y")), None, &[]), None);
+        assert_eq!(find_any(&s(&t.join("y")), None, &[]), None);
         // The parent, the app folder and the Windows folders count with their own files only.
-        assert_eq!(find_import_dir(&s(&t.join("x/backups/none")), None, &[]), Some(t.join("x/backups")));
-        assert_eq!(find_import_dir("", Some(&t.join("x")), &[t.join("x/backups")]), Some(t.join("x/backups")));
+        assert_eq!(find_any(&s(&t.join("x/backups/none")), None, &[]), Some(t.join("x/backups")));
+        assert_eq!(find_any("", Some(&t.join("x")), &[t.join("x/backups")]), Some(t.join("x/backups")));
     }
 
     #[test]
@@ -446,10 +664,13 @@ mod tests {
         put(&t.join("x/FormulaData.bak"), TAPE);
         put(&t.join("x/CustomerData.bak"), TAPE);
         assert_eq!(recognize(&s(&t.join("x"))), Ok(MSG_EXPORT));
-        assert_eq!(customer_backup(&s(&t.join("x"))), None);
+        // Customers come from the export too, not from a backup beside it.
+        assert_eq!(customer_files(&s(&t.join("x"))), None);
         // The export is what gets read; neither is complete enough to build from.
         let e = build_shop(&t.join("x"), &t.join("out.sqlite"), true, &|_| {}).unwrap_err();
         assert!(format!("{e:#}").contains("FM_DATA_X"), "{e:#}");
+        part(&t.join("x/customers"));
+        assert_eq!(customer_files(&s(&t.join("x"))), Some(t.join("x/customers")));
     }
 
     #[test]
@@ -469,7 +690,7 @@ mod tests {
     #[test]
     fn a_failed_dataset_is_taken_back() {
         let t = tmp("attempt");
-        write_library(&t, &t.join("out.sqlite"), &|_| {}, |imp| {
+        write_library(&t, None, &t.join("out.sqlite"), &|_| {}, |imp| {
             assert!(imp.attempt("good", |imp| imp.add_source("k", "good", None, None, "").map(drop))?);
             let failed = imp.attempt("bad", |imp| {
                 imp.add_source("k", "bad", None, None, "")?;
@@ -509,5 +730,159 @@ mod tests {
             part(&d.join(name));
             assert!(is_export_dir(&d), "{name}");
         }
+    }
+
+    /// A library in `dir` with these (kind, name) sources added one import at a time.
+    fn library_with(dir: &Path, names: &[(&str, &str)]) -> PathBuf {
+        let lib = dir.join("openformula.sqlite");
+        for (kind, name) in names {
+            let base = lib.exists().then(|| lib.clone());
+            write_library(dir, base.as_deref(), &lib, &|_| {}, |imp| add_rows(imp, kind, name)).unwrap();
+        }
+        lib
+    }
+
+    /// One dataset with a row in every table a formula needs.
+    fn add_rows(imp: &mut Importer, kind: &str, name: &str) -> Result<()> {
+        let id = imp.add_source(kind, name, None, None, "test")?;
+        imp.tx.execute_batch(&format!(
+            "INSERT INTO colorant_systems (source_id, id, name, increments, increment_label) VALUES ({id}, 1, 'S', 384, '');
+             INSERT INTO colorants (source_id, id, colorant_system_id, code, sort_order) VALUES ({id}, 1, 1, 'BX', 1);
+             INSERT INTO can_sizes (source_id, id, name, units, amount, amount_uom) VALUES ({id}, 1, 'Gallon', 'FluidOunces', 128, 1);
+             INSERT INTO products (source_id, id, name) VALUES ({id}, 1, 'Paint');
+             INSERT INTO colors (source_id, id, number, name, search_key) VALUES ({id}, 1, '6000-11', 'Natural White', '6000-11');
+             INSERT INTO formulas (source_id, id, version, colorant_system_id, can_size_id) VALUES ({id}, 1, 1, 1, 1);
+             INSERT INTO formula_components (source_id, formula_id, formula_version, colorant_id, units, amount_uom, amount)
+                 VALUES ({id}, 1, 1, 1, 'FluidOunces', 48, 2);"
+        ))?;
+        Ok(())
+    }
+
+    /// Rows per source in the tables [`add_rows`] fills.
+    fn rows_by_source(lib: &Path) -> Vec<(String, i64, i64)> {
+        let c = Connection::open(lib).unwrap();
+        let mut v = Vec::new();
+        for table in ["colorant_systems", "colorants", "can_sizes", "products", "colors", "formulas", "formula_components"] {
+            let mut st = c.prepare(&format!("SELECT source_id, count(*) FROM {table} GROUP BY source_id")).unwrap();
+            v.extend(st.query_map([], |r| Ok((table.to_string(), r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap));
+        }
+        v
+    }
+
+    fn source_names(lib: &Path) -> Vec<(i64, String)> {
+        Db::open(lib).unwrap().sources().unwrap().into_iter().map(|s| (s.id, s.name)).collect()
+    }
+
+    #[test]
+    fn a_second_import_keeps_the_first() {
+        let t = tmp("second");
+        let lib = library_with(&t, &[("ppg-efb", "PPG")]);
+        let first = rows_by_source(&lib);
+        let lib = library_with(&t, &[("xrite-fm-colorpro", "RONA"), ("xrite-fm-colorpro", "RONA")]);
+        // The same data again is another copy.
+        assert_eq!(source_names(&lib), [(1, "PPG".into()), (2, "RONA".into()), (3, "RONA".into())]);
+        let all = rows_by_source(&lib);
+        assert!(first.iter().all(|r| all.contains(r)));
+        assert_eq!(all.len(), 3 * first.len());
+    }
+
+    #[test]
+    fn removing_a_source_leaves_the_others() {
+        let t = tmp("remove");
+        let lib = library_with(&t, &[("ppg-efb", "PPG"), ("xrite-fm-colorpro", "RONA"), ("xrite-fm-colorpro", "SICO")]);
+        let before = rows_by_source(&lib);
+        Connection::open(&lib).unwrap().execute("UPDATE meta SET value = '0' WHERE key = 'built_at_unix'", []).unwrap();
+        remove_library(&lib, 2, &lib).unwrap();
+        assert_ne!(Db::open(&lib).unwrap().meta("built_at_unix").unwrap().unwrap(), "0");
+        assert_eq!(source_names(&lib), [(1, "PPG".into()), (3, "SICO".into())]);
+        assert_eq!(rows_by_source(&lib), before.into_iter().filter(|r| r.1 != 2).collect::<Vec<_>>());
+        let broken: i64 = Connection::open(&lib).unwrap().query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(broken, 0);
+        // A source that is gone is an error, and the file stays.
+        assert!(remove_library(&lib, 2, &lib).is_err());
+        assert_eq!(source_names(&lib).len(), 2);
+        // The last one can go too, and the file can be added to again.
+        remove_library(&lib, 1, &lib).unwrap();
+        remove_library(&lib, 3, &lib).unwrap();
+        assert!(source_names(&lib).is_empty());
+        assert_eq!(source_names(&library_with(&t, &[("k", "new")])), [(1, "new".into())]);
+    }
+
+    #[test]
+    fn a_failed_import_keeps_the_library() {
+        let t = tmp("add-failed");
+        let lib = library_with(&t, &[("ppg-efb", "PPG")]);
+        let before = std::fs::read(&lib).unwrap();
+        put(&t.join("efb/FormulaData.bak"), TAPE);
+        put(&t.join("cd/FB1.ZIP"), b"broken");
+        for (system, dir) in [(System::FormulaPro, "efb"), (System::ColorDesigner, "cd"), (System::FmColorPro, "efb"), (System::XriteUpdate, "cd")] {
+            assert!(add_library(system, &t.join(dir), &lib, &lib, &|_| {}).is_err(), "{system:?}");
+        }
+        assert_eq!(std::fs::read(&lib).unwrap(), before);
+        assert!(!t.join("openformula.sqlite.tmp").exists());
+        // A file that is not a library is not replaced either.
+        std::fs::write(&lib, b"something else").unwrap();
+        assert!(write_library(&t, Some(&lib), &lib, &|_| {}, |imp| add_rows(imp, "k", "x")).is_err());
+        assert_eq!(std::fs::read(&lib).unwrap(), b"something else");
+    }
+
+    #[test]
+    fn xrite_imported_first_gets_its_swatches_later() {
+        let t = tmp("swatches");
+        let lib = library_with(&t, &[("xrite-fm-colorpro", "RONA")]);
+        write_library(&t, Some(&lib), &lib, &|_| {}, |imp| {
+            add_rows(imp, "ppg-efb", "PPG")?;
+            imp.tx.execute_batch("UPDATE colors SET rgb = 255 WHERE source_id = 2; UPDATE colorants SET rgb = 7 WHERE source_id = 2;")?;
+            imp.fill_swatches()
+        })
+        .unwrap();
+        let c = Connection::open(&lib).unwrap();
+        let get = |sql: &str| c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0)).unwrap();
+        assert_eq!(get("SELECT rgb FROM colors WHERE source_id = 1"), Some(255));
+        assert_eq!(get("SELECT rgb FROM colorants WHERE source_id = 1"), Some(7));
+    }
+
+    #[test]
+    fn each_system_takes_only_its_own_files() {
+        use System::*;
+        let t = tmp("systems");
+        part(&t.join("export/efb"));
+        part(&t.join("export/fm"));
+        put(&t.join("ppg/FormulaData.bak"), TAPE);
+        put(&t.join("people/CustomerData.bak"), TAPE);
+        put(&t.join("cd/Data/FB1.ZIP"), b"");
+        let program = program(b";!@Install@!UTF-8!\n;!@InstallEnd@!7z\xbc\xaf\x27\x1c");
+        put(&t.join("update/XRITE COLORDESIGNER/A ENGLISH.exe"), &program);
+        for language in ["FRENCH", "ENGLISH"] {
+            mk(&t.join("update/FM COLORPRO").join(language));
+            zip_with(&t.join("update/FM COLORPRO").join(language).join("Database.zip"), &[("FM_DATA_SICO.mdf", b"")]);
+        }
+        for (dir, takes) in [
+            ("export", &[FormulaPro, FmColorPro][..]),
+            ("ppg", &[FormulaPro]),
+            ("people", &[]),
+            ("cd", &[ColorDesigner]),
+            ("update", &[XriteUpdate]),
+            ("update/XRITE COLORDESIGNER", &[XriteUpdate]),
+            ("update/FM COLORPRO/ENGLISH", &[FmColorPro, XriteUpdate]),
+            ("missing", &[]),
+        ] {
+            let got: Vec<_> = System::ALL.into_iter().filter(|y| y.recognize(&s(&t.join(dir))).is_ok()).collect();
+            assert_eq!(got, takes, "{dir}");
+        }
+        // One language of an update, with the update programs.
+        let files = XriteUpdate.files(&t.join("update"), true);
+        assert_eq!(files.brands, [t.join("update/FM COLORPRO/ENGLISH/Database.zip")]);
+        assert_eq!(files.updaters.len(), 1);
+        assert_eq!(FmColorPro.files(&t.join("update/FM COLORPRO"), true).brands, files.brands);
+        // A folder for another import says which one.
+        assert!(FormulaPro.recognize(&s(&t.join("cd"))).unwrap_err().contains("X-Rite ColorDesigner import"));
+        assert!(ColorDesigner.recognize(&s(&t.join("update"))).unwrap_err().contains("X-Rite update import"));
+        assert_eq!(FormulaPro.recognize(&s(&t.join("people"))), Err(MSG_CUSTOMERS_ONLY));
+        assert_eq!(FormulaPro.recognize(" ").unwrap_err(), "Choose the folder that contains the FormulaPro backup.");
+        assert!(System::ALL.iter().all(|y| !y.label().contains("2026")));
+        // Find looks for the files of the import it belongs to.
+        assert_eq!(find_import_dir(FormulaPro, &s(&t.join("people")), None, &[]), Some(t.join("people")));
+        assert_eq!(find_import_dir(FmColorPro, &s(&t.join("ppg")), None, &[t.join("update/FM COLORPRO/ENGLISH")]), Some(t.join("update/FM COLORPRO/ENGLISH")));
     }
 }

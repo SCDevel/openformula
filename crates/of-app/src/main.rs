@@ -62,7 +62,7 @@ fn find_db() -> Result<PathBuf> {
 }
 
 /// Optional startup state: `--page colors|customers|settings --query TEXT --product-query TEXT
-/// --kind KIND --color N --product N --dialog save-custom|save-customer|new-customer|print`.
+/// --section import|… (of Settings) --kind KIND --color N --product N --dialog save-custom|save-customer|new-customer|print`.
 #[derive(Default)]
 pub struct Start {
     pub page: Option<String>,
@@ -71,6 +71,8 @@ pub struct Start {
     pub dialog: Option<String>,
     pub submit: bool,
     pub kind: Option<String>,
+    /// Section of the Settings page.
+    pub section: Option<String>,
     pub color: Option<usize>,
     pub product: Option<usize>,
 }
@@ -91,6 +93,7 @@ impl Start {
                 "--product-query" => s.product_query = v,
                 "--dialog" => s.dialog = v,
                 "--kind" => s.kind = v,
+                "--section" => s.section = v,
                 "--color" => s.color = v.and_then(|v| v.parse().ok()),
                 "--product" => s.product = v.and_then(|v| v.parse().ok()),
                 _ => with_console(|| eprintln!("ignoring argument {a:?}")),

@@ -1,7 +1,7 @@
 //! The OpenFormula window: nav rail + Home / Colors / Customers / Settings, plus dialogs.
 //!
-//! Two databases back the app: the read-only formula library (`openformula.sqlite`, rebuilt
-//! by imports) and the user's own writable data (`user.sqlite`: customers, saved formulas,
+//! Two databases back the app: the read-only formula library (`openformula.sqlite`, which
+//! imports add to) and the user's own writable data (`user.sqlite`: customers, saved formulas,
 //! the custom colour library, settings).
 
 use std::path::PathBuf;
@@ -16,9 +16,10 @@ use of_core::db::{ColorQuery, Db, SourceFilter};
 use of_core::model::*;
 use of_core::print::Paper;
 use of_core::userdb::UserDb;
+use of_import::build::System;
 
 use crate::editor::Modal;
-use crate::settings::SettingsPage;
+use crate::settings::{Section, SettingsPage};
 use crate::widgets::*;
 use crate::{icons, theme};
 
@@ -40,6 +41,13 @@ pub const KINDS: [(&str, &str); 5] = [
     ("xrite-fm-colorpro", "X-Rite FM ColorPro"),
 ];
 
+/// The search chips as (kind, label): All, My Colors, and each system that has a library which is
+/// not hidden.
+pub fn search_chips(sources: &[Source], hidden: &[String]) -> Vec<(&'static str, &'static str)> {
+    let shown = |kind: &str| sources.iter().any(|s| s.kind == kind && !hidden.contains(&s.key()));
+    KINDS.into_iter().filter(|(kind, _)| matches!(*kind, "" | "custom") || shown(kind)).collect()
+}
+
 pub fn new_input(cx: &mut App) -> Entity<EditableTextState> {
     cx.new(|cx| EditableTextState::new(StringStorage::default(), cx))
 }
@@ -59,11 +67,37 @@ pub struct Prefs {
     pub hidden: Vec<String>,
     pub print_header: String,
     pub paper: Paper,
+    /// Chosen page length in mm for each of `Paper::ALL`; 0 is automatic.
+    pub lengths: [u32; Paper::ALL.len()],
     pub show_swatch: bool,
-    pub export_dir: String,
+    /// The folder each of `System::ALL` was last imported from.
+    pub import_dirs: [String; System::ALL.len()],
+}
+
+/// Setting that holds the folder `system` is imported from. FormulaPro has the one from before
+/// each system had its own.
+pub fn import_dir_key(system: System) -> String {
+    match system {
+        System::FormulaPro => "import.export_dir".into(),
+        other => format!("import.dir.{}", other.key()),
+    }
+}
+
+pub fn length_key(paper: Paper) -> String {
+    format!("print.length.{}", paper.key())
+}
+
+/// Position of `paper` in `Prefs::lengths`.
+pub fn paper_index(paper: Paper) -> usize {
+    Paper::ALL.iter().position(|p| *p == paper).unwrap_or(0)
 }
 
 impl Prefs {
+    /// The chosen page length for `paper`.
+    pub fn length(&self, paper: Paper) -> Option<u32> {
+        Some(self.lengths[paper_index(paper)]).filter(|mm| *mm > 0)
+    }
+
     fn load(u: Option<&UserDb>) -> Self {
         let get = |k: &str| u.and_then(|u| u.setting(k));
         Self {
@@ -71,8 +105,9 @@ impl Prefs {
             hidden: get("search.hidden_sources").map(|v| v.lines().map(str::to_string).collect()).unwrap_or_default(),
             print_header: get("print.header").unwrap_or_default(),
             paper: Paper::from_key(&get("print.paper").unwrap_or_default()),
+            lengths: Paper::ALL.map(|p| get(&length_key(p)).and_then(|v| v.parse().ok()).unwrap_or(0)),
             show_swatch: get("print.swatch").is_none_or(|v| v != "0"),
-            export_dir: get("import.export_dir").unwrap_or_default(),
+            import_dirs: System::ALL.map(|s| get(&import_dir_key(s)).unwrap_or_default()),
         }
     }
 }
@@ -140,7 +175,7 @@ pub struct OpenFormula {
     pub want_focus: Option<FocusHandle>,
     pub focus: FocusHandle,
     #[cfg(windows)]
-    pub updater: crate::update_win::Updater,
+    pub updater: crate::update::Updater,
     pub _subs: Vec<Subscription>,
 }
 
@@ -258,6 +293,10 @@ impl OpenFormula {
     pub fn apply_start(&mut self, s: &crate::Start, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(k) = &s.kind {
             self.colors.kind = k.clone();
+            self.reset_lost_filter();
+        }
+        if let Some(section) = s.section.as_deref().and_then(Section::from_key) {
+            self.settings.section = section;
         }
         let page = match s.page.as_deref() {
             Some("colors") => Page::Colors,
@@ -297,7 +336,11 @@ impl OpenFormula {
             Some("new-color") => self.open_new_editor(Dest::MyColors, None, cx),
             Some("save-customer") => self.open_customer_picker(cx),
             Some("new-customer") => self.open_customer_form(None, cx),
-            Some("import-library") => self.start_library_import(cx),
+            Some(d) if d.starts_with("import-library:") => {
+                if let Some(system) = System::ALL.into_iter().find(|s| s.key() == &d["import-library:".len()..]) {
+                    self.start_import(system, cx);
+                }
+            }
             Some("delete") => {
                 let id = match self.page {
                     Page::Customers => self.cust.saved.as_ref().and_then(|s| s.id),
@@ -334,7 +377,19 @@ impl OpenFormula {
     pub fn refresh_library_info(&mut self) {
         self.sources = self.db.as_ref().and_then(|d| d.sources().ok()).unwrap_or_default();
         self.stats = self.db.as_ref().and_then(|d| d.source_stats().ok()).unwrap_or_default();
+        self.reset_lost_filter();
         self.refresh_counts();
+    }
+
+    /// Search all sources again when the chosen chip is no longer there.
+    pub fn reset_lost_filter(&mut self) {
+        if !search_chips(&self.sources, &self.prefs.hidden).iter().any(|(kind, _)| *kind == self.colors.kind) {
+            self.colors.kind.clear();
+            self.colors.source = None;
+        }
+        if self.colors.source.is_some_and(|id| !self.sources.iter().any(|s| s.id == id)) {
+            self.colors.source = None;
+        }
     }
 
     pub fn refresh_counts(&mut self) {
@@ -609,7 +664,10 @@ impl Render for OpenFormula {
                 .child(
                     div().flex().justify_center().pb_8().child(
                         button("goto-settings", Some(icons::GEAR), "Open Settings → Import", Btn::Primary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.go(Page::Settings, w, cx))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                this.settings.section = Section::Import;
+                                this.go(Page::Settings, w, cx);
+                            })),
                     ),
                 )
                 .into_any_element(),
@@ -974,5 +1032,23 @@ impl OpenFormula {
 impl Focusable for OpenFormula {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chips_follow_the_libraries() {
+        let source = |id, kind: &str, name: &str| Source { id, kind: kind.into(), name: name.into(), external_key: None, version: None };
+        let kinds = |sources: &[Source], hidden: &[String]| search_chips(sources, hidden).into_iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(kinds(&[], &[]), ["", "custom"]);
+        let all = [source(1, "ppg-efb", "PPG"), source(2, "xrite-fm-colorpro", "RONA"), source(3, "xrite-fm-colorpro", "SICO")];
+        // ColorDesigner was never imported, so it has no chip.
+        assert_eq!(kinds(&all, &[]), ["", "custom", "ppg-efb", "xrite-fm-colorpro"]);
+        // One library left to search keeps the chip; hiding the last one takes it away.
+        assert_eq!(kinds(&all, &[all[1].key()]), ["", "custom", "ppg-efb", "xrite-fm-colorpro"]);
+        assert_eq!(kinds(&all, &[all[1].key(), all[2].key()]), ["", "custom", "ppg-efb"]);
     }
 }

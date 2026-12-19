@@ -31,6 +31,8 @@ pub enum Dest {
 pub enum Confirm {
     DeleteFormula(i64),
     DeleteCustomer(i64),
+    /// A formula library, by `sources.id`.
+    RemoveLibrary(i64),
 }
 
 pub enum Modal {
@@ -39,9 +41,12 @@ pub enum Modal {
     PickCustomer(Box<PickCustomer>),
     Confirm(Confirm),
     Print(Box<PrintPreview>),
-    /// A newer release is ready to install (Windows only).
+    /// The check at startup found a newer release (Windows only).
     #[cfg(windows)]
-    Update(crate::update::Offer),
+    UpdateNotice { version: String },
+    /// The update is downloading; the app closes when it is done.
+    #[cfg(windows)]
+    Updating { version: String },
 }
 
 // =========================================================================================
@@ -372,6 +377,10 @@ impl OpenFormula {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if matches!(self.modal, Some(Modal::Updating { .. })) {
+            return;
+        }
         if self.modal.take().is_some() {
             self.go(self.page, window, cx);
         }
@@ -606,8 +615,13 @@ impl OpenFormula {
 
     fn run_confirm(&mut self, c: Confirm, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
+        if let Confirm::RemoveLibrary(id) = c {
+            self.start_removal(id, cx);
+            return self.go(self.page, window, cx);
+        }
         let Some(u) = &self.user else { return };
         match c {
+            Confirm::RemoveLibrary(_) => {}
             Confirm::DeleteFormula(id) => {
                 let r = u.delete_formula(id);
                 self.report(r);
@@ -771,7 +785,13 @@ impl OpenFormula {
                         let n = self.cust.results.iter().find(|r| r.id == id).map(|r| r.formula_count).unwrap_or(0);
                         format!("Delete this customer and their {n} saved formula{}? This cannot be undone.", if n == 1 { "" } else { "s" })
                     }
+                    Confirm::RemoveLibrary(id) => format!(
+                        "Remove {} and its formulas from the formula library? Your own data and the other libraries stay. \
+                         To get it back, import it again.",
+                        self.library_label(id)
+                    ),
                 };
+                let action = if matches!(c, Confirm::RemoveLibrary(_)) { "Remove" } else { "Delete" };
                 let footer = div()
                     .flex_1()
                     .flex()
@@ -779,14 +799,16 @@ impl OpenFormula {
                     .child(div().flex_1())
                     .child(cancel().on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_modal(w, cx))))
                     .child(
-                        button("confirm-delete", Some(icons::TRASH), "Delete", Btn::Danger)
+                        button("confirm-delete", Some(icons::TRASH), action, Btn::Danger)
                             .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| this.run_confirm(c, w, cx))),
                     );
                 modal_frame("Are you sure?", 440., div().child(text), footer).into_any_element()
             }
             Modal::Print(p) => self.render_print(p, window, cx).into_any_element(),
             #[cfg(windows)]
-            Modal::Update(o) => self.render_update_modal(o, cx),
+            Modal::UpdateNotice { version } => self.render_update_notice(version, cx),
+            #[cfg(windows)]
+            Modal::Updating { version } => self.render_updating(version),
         }
     }
 

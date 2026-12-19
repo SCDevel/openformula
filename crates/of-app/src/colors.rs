@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, svg, uniform_list, AnyElement, ClickEvent, Context, FontWeight, SharedString, Window};
 use of_core::model::*;
 
-use crate::app::{OpenFormula, Shown, KINDS, RESULT_LIMIT};
+use crate::app::{search_chips, OpenFormula, Shown, RESULT_LIMIT};
 use crate::editor::{Confirm, Dest, DocPane};
 use crate::widgets::*;
 use crate::{icons, theme};
@@ -14,10 +14,10 @@ impl OpenFormula {
         let query_empty = st.query.read(cx).as_str().trim().is_empty() && st.product_query.read(cx).as_str().trim().is_empty();
 
         // Filter chips: source family, then brand/book within it.
-        let kind_chips = KINDS.iter().map(|(k, label)| {
-            let active = st.kind == *k;
+        let kind_chips = search_chips(&self.sources, &self.prefs.hidden).into_iter().map(|(k, label)| {
+            let active = st.kind == k;
             let k2 = k.to_string();
-            let label = if *k == "custom" { format!("{label} ({})", self.custom_count) } else { label.to_string() };
+            let label = if k == "custom" { format!("{label} ({})", self.custom_count) } else { label.to_string() };
             chip(SharedString::from(format!("kind-{k}")), label, active, (!k.is_empty()).then(|| theme::kind_color(k)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.colors.kind = k2.clone();

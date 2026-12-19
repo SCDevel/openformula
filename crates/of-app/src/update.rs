@@ -91,6 +91,94 @@ pub fn check_release(current: &str, body: &str) -> Option<Check> {
     })
 }
 
+/// The copy of the app that is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningCopy {
+    /// Put in place by setup; the only one that updates itself.
+    Installed,
+    /// Installed, with a download or swap from an earlier update still there.
+    UpdatePending,
+    Portable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTask {
+    Checking,
+    Installing,
+}
+
+/// What Settings → Updates shows. A check only records what it found; the download starts
+/// from the offer [`Updater::begin_install`] hands out, and nothing else hands one out.
+#[derive(Debug, Default)]
+pub struct Updater {
+    task: Option<UpdateTask>,
+    /// (ok, message)
+    status: Option<(bool, String)>,
+    offer: Option<Offer>,
+}
+
+impl Updater {
+    pub fn task(&self) -> Option<UpdateTask> {
+        self.task
+    }
+    pub fn status(&self) -> Option<&(bool, String)> {
+        self.status.as_ref()
+    }
+    /// The update Install update would install; `None` hides the button.
+    pub fn installable(&self) -> Option<&Offer> {
+        self.offer.as_ref().filter(|_| self.task.is_none())
+    }
+    /// False when a check or an install is already running.
+    pub fn begin_check(&mut self, manual: bool) -> bool {
+        if self.task.is_some() {
+            return false;
+        }
+        self.task = Some(UpdateTask::Checking);
+        self.offer = None;
+        self.status = manual.then(|| (true, "Checking for updates…".into()));
+        true
+    }
+    /// Record a check's result. The check at startup (`manual` false) only reports an update
+    /// that can be installed.
+    pub fn finish_check(&mut self, manual: bool, result: Result<Check, String>, copy: RunningCopy) {
+        self.task = None;
+        let status = match result {
+            Err(e) => (false, format!("Could not check for updates: {e}.")),
+            Ok(Check::UpToDate) => (true, format!("OpenFormula {VERSION} is up to date.")),
+            Ok(Check::NoWindowsBuild { version }) => (true, format!("Version {version} is out, but it has no Windows build yet.")),
+            Ok(Check::Available(offer)) => match copy {
+                RunningCopy::Portable => (
+                    true,
+                    format!("Version {} is available. Only the copy installed by openformula-setup updates itself.", offer.version),
+                ),
+                RunningCopy::UpdatePending => (
+                    true,
+                    "An update was already started. Restart OpenFormula. If this message stays, run openformula-setup.".into(),
+                ),
+                RunningCopy::Installed => {
+                    let msg = format!("Version {} is available.", offer.version);
+                    self.offer = Some(offer);
+                    (true, msg)
+                }
+            },
+        };
+        if manual || self.offer.is_some() {
+            self.status = Some(status);
+        }
+    }
+    /// The person pressed Install update: the offer to download, once.
+    pub fn begin_install(&mut self) -> Option<Offer> {
+        let offer = self.installable()?.clone();
+        self.task = Some(UpdateTask::Installing);
+        Some(offer)
+    }
+    /// The offer stays, so Install update can be pressed again.
+    pub fn install_failed(&mut self, error: &str) {
+        self.task = None;
+        self.status = Some((false, format!("Update failed: {error}. OpenFormula was not changed.")));
+    }
+}
+
 /// A downloaded file is kept only if it looks like a Windows executable.
 pub fn looks_like_exe(head: &[u8]) -> bool {
     head.starts_with(b"MZ")
@@ -128,10 +216,15 @@ impl InstallPaths {
     pub fn script(&self) -> PathBuf {
         self.dir.join(SCRIPT)
     }
+    /// The shortcuts' icon, written by setup.
+    #[allow(dead_code)]
+    pub fn icon(&self) -> PathBuf {
+        self.dir.join("openformula.ico")
+    }
     /// Everything uninstall removes from the install folder (used by of-setup).
     #[allow(dead_code)]
-    pub fn owned_files(&self) -> [PathBuf; 4] {
-        [self.exe(), self.old(), self.download(), self.script()]
+    pub fn owned_files(&self) -> [PathBuf; 5] {
+        [self.exe(), self.old(), self.download(), self.script(), self.icon()]
     }
     /// Left behind by a finished update; removed on the next start.
     pub fn leftovers(&self) -> [PathBuf; 2] {
@@ -430,6 +523,66 @@ mod tests {
         assert_eq!(check_release("0.1.0", ""), None);
     }
 
+    fn offer() -> Offer {
+        Offer { version: "9.0.0".into(), url: "https://github.com/x".into() }
+    }
+
+    #[test]
+    fn a_check_never_installs() {
+        for manual in [true, false] {
+            let mut u = Updater::default();
+            assert!(u.begin_check(manual));
+            assert_eq!(u.begin_install(), None, "nothing to install while checking");
+            u.finish_check(manual, Ok(Check::Available(offer())), RunningCopy::Installed);
+            assert_eq!(u.task(), None, "the check started something");
+            assert_eq!(u.installable(), Some(&offer()));
+            assert_eq!(u.status(), Some(&(true, "Version 9.0.0 is available.".into())));
+        }
+    }
+
+    #[test]
+    fn install_is_a_separate_step() {
+        let mut u = Updater::default();
+        assert_eq!(u.begin_install(), None);
+        assert!(u.begin_check(true));
+        assert!(!u.begin_check(true));
+        u.finish_check(true, Ok(Check::Available(offer())), RunningCopy::Installed);
+        assert_eq!(u.begin_install(), Some(offer()));
+        assert_eq!(u.task(), Some(UpdateTask::Installing));
+        assert_eq!(u.begin_install(), None, "a second press starts nothing");
+        assert!(!u.begin_check(true));
+        u.install_failed("no network");
+        assert_eq!(u.installable(), Some(&offer()));
+        // A later check replaces the offer.
+        assert!(u.begin_check(true));
+        u.finish_check(true, Ok(Check::UpToDate), RunningCopy::Installed);
+        assert_eq!(u.installable(), None);
+    }
+
+    #[test]
+    fn no_install_button_without_an_installable_update() {
+        let available = || Ok(Check::Available(offer()));
+        let cases: [(Result<Check, String>, RunningCopy, &str); 5] = [
+            (available(), RunningCopy::Portable, "Only the copy installed by openformula-setup"),
+            (available(), RunningCopy::UpdatePending, "already started"),
+            (Ok(Check::UpToDate), RunningCopy::Installed, "up to date"),
+            (Ok(Check::NoWindowsBuild { version: "9.0.0".into() }), RunningCopy::Installed, "no Windows build"),
+            (Err("offline".into()), RunningCopy::Installed, "offline"),
+        ];
+        for (result, copy, text) in cases {
+            let mut u = Updater::default();
+            u.begin_check(true);
+            u.finish_check(true, result.clone(), copy);
+            assert_eq!(u.installable(), None, "{text}");
+            assert!(u.status().unwrap().1.contains(text), "{text}");
+            // The check at startup says nothing about these.
+            let mut u = Updater::default();
+            u.begin_check(false);
+            u.finish_check(false, result, copy);
+            assert_eq!((u.installable(), u.status()), (None, None), "{text}");
+        }
+    }
+
     #[test]
     fn json() {
         let j = Json::parse(RELEASE).unwrap();
@@ -467,7 +620,7 @@ mod tests {
             let name = f.file_name().unwrap().to_string_lossy().to_lowercase();
             assert!(!name.contains("sqlite"), "{name}");
         }
-        assert!(!p.leftovers().contains(&p.exe()));
+        assert!(!p.leftovers().contains(&p.exe()) && !p.leftovers().contains(&p.icon()));
         let script = apply_script().to_lowercase();
         for forbidden in ["sqlite", "appdata", "rmdir", "rd ", "/s", "del *", "taskkill"] {
             assert!(!script.contains(forbidden), "script mentions {forbidden:?}");

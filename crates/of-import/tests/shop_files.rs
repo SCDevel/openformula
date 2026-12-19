@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use of_core::db::{ColorQuery, Db, SourceFilter};
 use of_core::userdb::UserDb;
-use of_import::build::{build_shop, customer_backup, import_customer_backup};
+use of_import::build::{build_shop, customer_files, import_customer_files};
 use of_import::export::{Table, Tables};
 use of_import::shop::{books, brands, ShopFiles, ShopTables};
 use of_import::{customers, Importer};
@@ -151,9 +151,9 @@ fn library_from_shop_files() {
     let mut through = UserDb::open(&dir.join("a/user.sqlite")).unwrap();
     assert_eq!(through.import_efb_customers(&lib).unwrap(), (11, 12));
     let mut straight = UserDb::open(&dir.join("b/user.sqlite")).unwrap();
-    let bak = customer_backup(&backups.to_string_lossy()).unwrap();
-    assert_eq!(import_customer_backup(&bak, &lib, &mut straight).unwrap(), (11, 12));
-    assert_eq!(import_customer_backup(&bak, &lib, &mut straight).unwrap(), (0, 0), "already imported");
+    let bak = customer_files(&backups.to_string_lossy()).unwrap();
+    assert_eq!(import_customer_files(&bak, &lib, &mut straight).unwrap(), (11, 12));
+    assert_eq!(import_customer_files(&bak, &lib, &mut straight).unwrap(), (0, 0), "already imported");
     let saved = |u: &UserDb| {
         let mut all = Vec::new();
         for c in u.search_customers("").unwrap() {

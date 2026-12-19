@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::files;
 use crate::update::{self, InstallPaths, EXE};
 use crate::Options;
+
+/// The drop from the app's side bar on its dark background.
+const ICON: &[u8] = include_bytes!("openformula.ico");
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Windows errors for a file held open by a running program.
@@ -150,11 +154,7 @@ fn install(o: &Options) -> Result<(), String> {
             println!("Installing OpenFormula {new_version} to {}.", paths.dir.display());
         }
         std::fs::create_dir_all(&paths.dir).map_err(|e| format!("create {}: {e}", paths.dir.display()))?;
-        // Copy beside the target, then swap, so a failed copy never leaves half a program.
-        let staging = paths.download();
-        let copied = std::fs::copy(&src, &staging).and_then(|_| std::fs::rename(&staging, &target));
-        if let Err(e) = copied {
-            let _ = std::fs::remove_file(&staging);
+        if let Err(e) = files::replace_exe(&paths, &src) {
             return Err(if is_lock(&e) {
                 "OpenFormula is running. Close it, then run setup again. The installed copy was left as it was.".into()
             } else {
@@ -163,12 +163,21 @@ fn install(o: &Options) -> Result<(), String> {
         }
     }
 
+    // Without it the shortcuts still work, with the plain program icon.
+    let icon = paths.icon();
+    if let Err(e) = files::replace_icon(&paths, ICON) {
+        eprintln!("The shortcut icon could not be written: {e}");
+    }
+    for (f, e) in files::remove_update_leftovers(&paths) {
+        eprintln!("{} from an earlier update could not be removed: {e}", f.display());
+    }
+
     // Each shortcut on its own: one that fails does not stop the other or undo the install.
     let mut places = Vec::new();
     for (name, place, lnk) in
         [("Start Menu shortcut", "the Start Menu", start_menu_shortcut()), ("desktop shortcut", "the desktop icon", desktop_shortcut())]
     {
-        match lnk.and_then(|lnk| write_shortcut(&lnk, &target, &paths.dir).map(|_| lnk)) {
+        match lnk.and_then(|lnk| write_shortcut(&lnk, &target, &paths.dir, &icon).map(|_| lnk)) {
             Ok(lnk) => {
                 println!("Wrote the {name}: {}", lnk.display());
                 places.push(place);
@@ -198,15 +207,17 @@ fn install(o: &Options) -> Result<(), String> {
 }
 
 /// Writes one shortcut (Start Menu or desktop) through WScript.Shell; rewritten on every run.
-fn write_shortcut(lnk: &Path, target: &Path, dir: &Path) -> Result<(), String> {
+/// `CreateShortcut` reads an existing one first, so its old arguments are cleared.
+fn write_shortcut(lnk: &Path, target: &Path, dir: &Path, icon: &Path) -> Result<(), String> {
     if let Some(parent) = lnk.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let script = "$ErrorActionPreference = 'Stop'; \
                   $s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OF_LNK); \
-                  $s.TargetPath = $env:OF_TARGET; $s.WorkingDirectory = $env:OF_DIR; \
-                  $s.Description = 'OpenFormula'; $s.Save()";
-    let out = powershell(script, &[("OF_LNK", lnk), ("OF_TARGET", target), ("OF_DIR", dir)])?;
+                  $s.TargetPath = $env:OF_TARGET; $s.Arguments = ''; $s.WorkingDirectory = $env:OF_DIR; \
+                  $s.Description = 'OpenFormula'; \
+                  if (Test-Path -LiteralPath $env:OF_ICON) { $s.IconLocation = $env:OF_ICON + ',0' }; $s.Save()";
+    let out = powershell(script, &[("OF_LNK", lnk), ("OF_TARGET", target), ("OF_DIR", dir), ("OF_ICON", icon)])?;
     if !lnk.exists() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -222,7 +233,7 @@ fn uninstall() -> Result<(), String> {
     let desktop = desktop_shortcut()
         .map_err(|e| eprintln!("The desktop folder was not found, so a desktop shortcut was not removed: {e}"))
         .ok();
-    for f in paths.owned_files().into_iter().chain([start_menu]).chain(desktop) {
+    for f in files::setup_files(&paths, start_menu, desktop) {
         if !f.exists() {
             continue;
         }

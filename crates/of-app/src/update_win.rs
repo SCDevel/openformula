@@ -11,22 +11,15 @@ use std::time::Duration;
 
 use gpui::{div, prelude::*, AnyElement, AsyncApp, ClickEvent, Context};
 
-use crate::app::OpenFormula;
+use crate::app::{OpenFormula, Page};
 use crate::editor::Modal;
-use crate::update::{self, Check, InstallPaths, Offer, VERSION};
+use crate::settings::Section;
+use crate::update::{self, Check, InstallPaths, Offer, RunningCopy, UpdateTask, VERSION};
 use crate::theme;
 use crate::widgets::*;
 
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Default)]
-pub struct Updater {
-    /// A check or download is running.
-    pub busy: bool,
-    /// Last result of a check from Settings: (ok, message).
-    pub status: Option<(bool, String)>,
-}
 
 fn install_paths() -> Option<InstallPaths> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -39,6 +32,14 @@ fn installed_here() -> Option<InstallPaths> {
     let me = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let installed = std::fs::canonicalize(paths.exe()).ok()?;
     (me == installed).then_some(paths)
+}
+
+fn running_copy() -> RunningCopy {
+    match installed_here() {
+        None => RunningCopy::Portable,
+        Some(p) if p.update_pending() => RunningCopy::UpdatePending,
+        Some(_) => RunningCopy::Installed,
+    }
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -147,10 +148,12 @@ async fn off_ui_thread<T: Send + 'static>(cx: &AsyncApp, f: impl FnOnce() -> T +
 
 impl OpenFormula {
     /// After the window is shown: clear a finished update's leftovers, then check quietly.
-    /// Does nothing unless this is the installed copy.
+    /// Does nothing unless this is the installed copy. Never downloads an update.
     pub fn after_window_shown(&mut self, cx: &mut Context<Self>) {
         let Some(paths) = installed_here() else { return };
-        self.updater.busy = true;
+        if !self.updater.begin_check(false) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let r = off_ui_thread(cx, move || {
                 for f in paths.leftovers() {
@@ -164,12 +167,11 @@ impl OpenFormula {
         .detach();
     }
 
+    /// Asks GitHub and shows the answer in Settings. Never downloads an update.
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if self.updater.busy {
+        if !self.updater.begin_check(true) {
             return;
         }
-        self.updater.busy = true;
-        self.updater.status = Some((true, "Checking for updates…".into()));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let r = off_ui_thread(cx, fetch_check).await;
@@ -179,55 +181,36 @@ impl OpenFormula {
     }
 
     fn on_check(&mut self, manual: bool, r: Result<Check, String>, cx: &mut Context<Self>) {
-        self.updater.busy = false;
-        let status = match r {
-            Err(e) => (false, format!("Could not check for updates: {e}.")),
-            Ok(Check::UpToDate) => (true, format!("OpenFormula {VERSION} is up to date.")),
-            Ok(Check::NoWindowsBuild { version }) => (true, format!("Version {version} is out, but it has no Windows build yet.")),
-            Ok(Check::Available(offer)) => match installed_here() {
-                None => (
-                    true,
-                    format!("Version {} is available. Only the copy installed by openformula-setup updates itself.", offer.version),
-                ),
-                Some(p) if p.update_pending() => (true, "An update is already being applied. Restart OpenFormula.".into()),
-                Some(_) => {
-                    let msg = format!("Version {} is available.", offer.version);
-                    if self.modal.is_none() {
-                        self.modal = Some(Modal::Update(offer));
-                    }
-                    (true, msg)
-                }
-            },
-        };
-        if manual {
-            self.updater.status = Some(status);
+        self.updater.finish_check(manual, r, running_copy());
+        // Found at startup, where Settings is not open: say so, unless a dialog is in use.
+        if !manual && self.modal.is_none() {
+            if let Some(offer) = self.updater.installable() {
+                self.modal = Some(Modal::UpdateNotice { version: offer.version.clone() });
+            }
         }
         cx.notify();
     }
 
-    fn apply_update(&mut self, offer: Offer, cx: &mut Context<Self>) {
-        if self.updater.busy {
-            return;
-        }
+    /// Install update: the only caller of [`stage_update`].
+    fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(paths) = installed_here() else { return };
-        self.updater.busy = true;
+        let Some(offer) = self.updater.begin_install() else { return };
+        // Keeps the app as it is until it closes, so no edit is begun and then lost.
+        self.modal = Some(Modal::Updating { version: offer.version.clone() });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let r = off_ui_thread(cx, move || stage_update(&paths, &offer)).await;
-            this.update(cx, |this, cx| {
-                this.updater.busy = false;
-                match r {
-                    Ok(()) => {
-                        // Close both databases, then quit so the script can swap the exe.
-                        this.user = None;
-                        this.db = None;
-                        cx.quit();
-                    }
-                    Err(e) => {
-                        this.modal = None;
-                        this.error = Some(format!("Update failed: {e}. OpenFormula was not changed."));
-                        cx.notify();
-                    }
+            this.update(cx, |this, cx| match r {
+                Ok(()) => {
+                    // Close both databases, then quit so the script can swap the exe.
+                    this.user = None;
+                    this.db = None;
+                    cx.quit();
+                }
+                Err(e) => {
+                    this.modal = None;
+                    this.updater.install_failed(&e);
+                    cx.notify();
                 }
             })
             .ok();
@@ -235,45 +218,62 @@ impl OpenFormula {
         .detach();
     }
 
-    pub fn render_update_modal(&self, offer: &Offer, cx: &mut Context<Self>) -> AnyElement {
-        let body = div().flex().flex_col().gap_2().child(format!("OpenFormula {} is available. You have {VERSION}.", offer.version)).child(
-            div().text_xs().text_color(theme::dim()).child(
-                "Update downloads it, closes OpenFormula, swaps the program and opens it again. Your customers, colors and settings are not touched.",
-            ),
-        );
-        let busy = self.updater.busy;
-        let offer = offer.clone();
+    pub fn render_update_notice(&self, version: &str, cx: &mut Context<Self>) -> AnyElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(format!("OpenFormula {version} is available. You have {VERSION}."))
+            .child(div().text_xs().text_color(theme::dim()).child("Nothing is installed until you choose Install update in Settings → Updates."));
         let footer = div()
             .flex_1()
             .flex()
             .gap_2()
             .child(div().flex_1())
             .child(button("update-later", None, "Later", Btn::Secondary).on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_modal(w, cx))))
-            .child(if busy {
-                button("update-now", None, "Downloading…", Btn::Secondary)
-            } else {
-                button("update-now", None, "Update", Btn::Primary)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.apply_update(offer.clone(), cx)))
-            });
+            .child(button("update-open", None, "Open Updates", Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                this.modal = None;
+                this.settings.section = Section::Updates;
+                this.go(Page::Settings, w, cx);
+            })));
         modal_frame("Update available", 480., body, footer).into_any_element()
     }
 
-    /// The Settings section: version and Check for updates.
+    pub fn render_updating(&self, version: &str) -> AnyElement {
+        let body = format!("Downloading OpenFormula {version}. OpenFormula closes and opens again when it is done.");
+        modal_frame("Installing update", 480., div().child(body), div()).into_any_element()
+    }
+
+    /// The Settings section: version, Check for updates and, once one is found, Install update.
     pub fn render_update_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
         let st = &self.updater;
         let card = card()
             .child(labeled("Version", div().child(VERSION)))
             .child(
-                div().flex().items_center().gap_3().child(if st.busy {
-                    button("set-check-updates", None, "Checking…", Btn::Secondary)
-                } else {
-                    button("set-check-updates", None, "Check for updates", Btn::Secondary)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)))
-                }),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(match st.task() {
+                        Some(UpdateTask::Checking) => button("set-check-updates", None, "Checking…", Btn::Secondary),
+                        Some(UpdateTask::Installing) => button("set-check-updates", None, "Installing…", Btn::Secondary),
+                        None => button("set-check-updates", None, "Check for updates", Btn::Secondary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx))),
+                    })
+                    .children(st.installable().map(|_| {
+                        button("set-install-update", None, "Install update", Btn::Primary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)))
+                    })),
             )
-            .children(st.status.clone().map(|(ok, msg)| div().text_color(if ok { theme::ok() } else { theme::danger() }).child(msg)));
-        div().flex().flex_col().gap_4().child(section_title("Updates")).child(card).child(
-            div().text_xs().text_color(theme::dim()).child("OpenFormula also checks once each time it starts."),
+            .children(st.status().cloned().map(|(ok, msg)| div().text_color(if ok { theme::ok() } else { theme::danger() }).child(msg)))
+            .children(st.installable().map(|_| {
+                div().text_xs().text_color(theme::dim()).child(
+                    "Install update downloads it, closes OpenFormula, swaps the program and opens it again. \
+                     Your customers, colors and settings are not touched.",
+                )
+            }));
+        div().flex().flex_col().gap_4().child(card).child(
+            div().text_xs().text_color(theme::dim()).child("OpenFormula also checks once each time it starts. A check never installs anything."),
         )
     }
 }

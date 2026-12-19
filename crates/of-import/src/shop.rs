@@ -45,11 +45,35 @@ pub struct ShopFiles {
 impl ShopFiles {
     /// Look at the files directly in `dir` and, with `children`, in its immediate child folders.
     pub fn scan(dir: &Path, children: bool) -> Self {
-        let mut found = Self::default();
         let (mut files, dirs) = list(dir);
         if children {
             dirs.iter().for_each(|d| files.extend(list(d).0));
         }
+        Self::sort_out(files)
+    }
+
+    /// Look through an X-Rite update, whose FM ColorPro databases are two folders down, once per
+    /// language (`FM COLORPRO/ENGLISH/Database.zip`). Only one language is kept, English if there:
+    /// the others repeat its brands.
+    pub fn scan_update(dir: &Path) -> Self {
+        let (mut files, dirs) = list(dir);
+        for d in &dirs {
+            let (below, deeper) = list(d);
+            files.extend(below);
+            let brand = |p: &PathBuf| lower_name(p) == "database.zip" || is_brand_mdf(&lower_name(p));
+            files.extend(deeper.iter().flat_map(|d| list(d).0).filter(brand));
+        }
+        let all = Self::sort_out(files);
+        let brands = match (english_only(&all.brands), all.brands.first()) {
+            (Some(english), _) => english,
+            (None, Some(first)) => all.brands.iter().filter(|p| p.parent() == first.parent()).cloned().collect(),
+            (None, None) => Vec::new(),
+        };
+        Self { updaters: all.updaters, brands, ..Self::default() }
+    }
+
+    fn sort_out(files: Vec<PathBuf>) -> Self {
+        let mut found = Self::default();
         for path in files {
             let name = lower_name(&path);
             let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
@@ -86,6 +110,13 @@ impl ShopFiles {
     pub fn has_formulas(&self) -> bool {
         !self.formula_baks.is_empty() || self.has_xrite()
     }
+}
+
+/// The databases in the first folder called English, if there is one; the folders of the other
+/// languages beside it repeat its brands.
+pub fn english_only(brands: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let folder = brands.iter().filter_map(|p| p.parent()).find(|d| lower_name(d).contains("english"))?;
+    Some(brands.iter().filter(|p| p.parent() == Some(folder)).cloned().collect())
 }
 
 fn push_if(list: &mut Vec<PathBuf>, path: PathBuf, test: impl Fn(&Path) -> bool) {

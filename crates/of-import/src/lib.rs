@@ -50,6 +50,7 @@ pub struct Importer<'t, 'c> {
 }
 
 impl<'t, 'c> Importer<'t, 'c> {
+    /// An importer for an empty library.
     pub fn new(tx: &'t Transaction<'c>) -> Self {
         Self {
             tx,
@@ -61,6 +62,14 @@ impl<'t, 'c> Importer<'t, 'c> {
             colorant_rgb: HashMap::new(),
             color_rgb_by_number: HashMap::new(),
         }
+    }
+
+    /// An importer that adds to the library already in `tx`.
+    pub fn adding(tx: &'t Transaction<'c>) -> Result<Self> {
+        let last: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM sources", [], |r| r.get(0))?;
+        let mut imp = Self { next_source: last + 1, ..Self::new(tx) };
+        imp.learn_swatches()?;
+        Ok(imp)
     }
 
     /// Register a dataset and return its new `sources.id`.
@@ -146,6 +155,38 @@ impl<'t, 'c> Importer<'t, 'c> {
         for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (number, rgb) = row?;
             self.color_rgb_by_number.entry(number_key(&number)).or_insert(rgb);
+        }
+        Ok(())
+    }
+
+    /// Give X-Rite colours and tints that were imported before FormulaPro the swatches they would
+    /// have had if FormulaPro had come first.
+    pub fn fill_swatches(&mut self) -> Result<()> {
+        self.learn_swatches()?;
+        let missing = |sql: &str| -> Result<Vec<(i64, i64, String)>> {
+            let mut st = self.tx.prepare(sql)?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        };
+        let colors = missing(
+            "SELECT c.source_id, c.id, c.number FROM colors c JOIN sources s ON s.id = c.source_id
+             WHERE c.rgb IS NULL AND c.number IS NOT NULL AND s.kind LIKE 'xrite-%'",
+        )?;
+        let mut set = self.tx.prepare("UPDATE colors SET rgb = ?3 WHERE source_id = ?1 AND id = ?2")?;
+        for (source, id, number) in colors {
+            if let Some(rgb) = self.rgb_for_number(&number) {
+                set.execute(params![source, id, rgb])?;
+            }
+        }
+        let colorants = missing(
+            "SELECT c.source_id, c.id, c.code FROM colorants c JOIN sources s ON s.id = c.source_id
+             WHERE c.rgb IS NULL AND s.kind = 'xrite-fm-colorpro'",
+        )?;
+        let mut set = self.tx.prepare("UPDATE colorants SET rgb = ?3 WHERE source_id = ?1 AND id = ?2")?;
+        for (source, id, code) in colorants {
+            if let Some(rgb) = self.colorant_rgb.get(&code.to_uppercase()) {
+                set.execute(params![source, id, rgb])?;
+            }
         }
         Ok(())
     }

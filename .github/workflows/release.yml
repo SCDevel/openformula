@@ -15,6 +15,7 @@ jobs:
     outputs:
       changed: ${{ steps.compare.outputs.changed }}
       version: ${{ steps.compare.outputs.version }}
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +53,29 @@ jobs:
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # Only this version's section, so a release never repeats older notes.
+      - id: notes
+        name: Read this version's section of CHANGELOG.md
+        if: steps.compare.outputs.changed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.compare.outputs.version }}
+        run: |
+          set -euo pipefail
+          notes=$(awk -v version="$VERSION" '
+            /^## / { in_section = ($2 == version) }
+            in_section
+          ' CHANGELOG.md)
+          if ! printf '%s\n' "$notes" | grep -qE '^[^#[:space:]]'; then
+            echo "::error::CHANGELOG.md has no notes under \"## $VERSION\"; publishing nothing."
+            exit 1
+          fi
+          {
+            echo "notes<<END_OF_CHANGELOG_SECTION"
+            printf '%s\n' "$notes"
+            echo "END_OF_CHANGELOG_SECTION"
+          } >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
@@ -141,6 +165,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.version.outputs.version }}
+      NOTES: ${{ needs.version.outputs.notes }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -174,15 +199,17 @@ jobs:
       - name: Create release
         run: |
           set -euo pipefail
-          cat > notes.md <<NOTES
-          OpenFormula $VERSION
+          printf '%s\n' "$NOTES" > notes.md
+          cat >> notes.md <<FILES
+
+          ### Files
 
           - \`openformula-x86_64-unknown-linux-gnu\`: Linux binary.
           - \`openformula-x86_64-pc-windows-msvc.exe\`: Windows portable exe (also what the installed app's updater downloads).
           - \`openformula-setup-x86_64-pc-windows-msvc.zip\`: Windows installer. Unzip, keep \`openformula.exe\` and \`openformula-setup.exe\` together, and run \`openformula-setup.exe\`.
 
           User data and formula libraries are not included.
-          NOTES
+          FILES
           gh release create "v$VERSION" \
             --target "${{ github.sha }}" \
             --title "OpenFormula $VERSION" \

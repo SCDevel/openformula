@@ -4,7 +4,7 @@
 //! Direct printer drivers (ESC/POS, label printers) can be added as further renderers.
 
 use crate::model::{CanSize, FormulaDoc};
-use crate::units::{fmt_volume, Display};
+use crate::units::Display;
 
 /// Paper the ticket is laid out for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +38,14 @@ impl Paper {
             Paper::Sheet => "Letter / A4",
         }
     }
+    /// Page width in mm. A sheet takes the width Letter and A4 share.
+    pub fn width_mm(self) -> u32 {
+        match self {
+            Paper::Receipt58 => 58,
+            Paper::Receipt80 => 80,
+            Paper::Sheet => 210,
+        }
+    }
     /// Characters per line for text output.
     pub fn columns(self) -> usize {
         match self {
@@ -53,6 +61,9 @@ pub struct PrintOptions {
     /// Store name / header line(s).
     pub header: String,
     pub paper: Paper,
+    /// Page length; a longer ticket makes the page longer. `None` is as long as the ticket on a
+    /// roll, and the printer's own sheet on Letter / A4.
+    pub length_mm: Option<u32>,
     pub show_swatch: bool,
     /// Amounts as fractions (½) rather than decimals.
     pub fractions: bool,
@@ -82,6 +93,25 @@ pub enum Line {
 pub struct Ticket {
     pub lines: Vec<Line>,
     pub paper: Paper,
+    pub length_mm: Option<u32>,
+}
+
+/// The paint's own name. Some X-Rite data puts the name of its library ("SICO FORMULAPRO") in
+/// front of the product or in its place; that is left out.
+fn product_line(doc: &FormulaDoc) -> &str {
+    let is_library = |s: &str| s.to_lowercase().ends_with("formulapro");
+    let name = doc.product_name.trim();
+    let series = doc.series.as_deref().unwrap_or("").trim();
+    if is_library(name) && !series.is_empty() && !is_library(series) {
+        return series;
+    }
+    if is_library(series) && name.get(..series.len()).is_some_and(|start| start.eq_ignore_ascii_case(series)) {
+        let rest = &name[series.len()..];
+        if rest.starts_with(char::is_whitespace) {
+            return rest.trim_start();
+        }
+    }
+    name
 }
 
 /// Lay out `doc` scaled to `can`.
@@ -101,19 +131,16 @@ pub fn ticket(doc: &FormulaDoc, can: &CanSize, opts: &PrintOptions) -> Ticket {
     if let Some(c) = opts.customer.as_ref().filter(|c| !c.trim().is_empty()) {
         l.push(Line::Field("Customer".into(), c.clone()));
     }
-    if !doc.product_name.is_empty() {
-        l.push(Line::Field("Product".into(), doc.product_name.clone()));
-    }
-    if let Some(s) = &doc.series {
-        l.push(Line::Field("Series".into(), s.clone()));
+    let product = product_line(doc);
+    if !product.is_empty() {
+        l.push(Line::Field("Product".into(), product.to_string()));
     }
     let base = doc.base_line();
     if !base.is_empty() {
         l.push(Line::Field("Base".into(), base));
     }
-    l.push(Line::Field("Can".into(), format!("{} ({})", can.name, fmt_volume(&can.units, can.amount, can.amount_uom))));
-    if !doc.system_name.is_empty() {
-        l.push(Line::Field("System".into(), doc.system_name.clone()));
+    if !can.name.is_empty() {
+        l.push(Line::Field("Can".into(), can.name.clone()));
     }
     l.push(Line::Rule);
     l.push(Line::TableHead("OZ".into(), format!("{} ({}THS)", doc.increment_label, doc.increments)));
@@ -132,31 +159,35 @@ pub fn ticket(doc: &FormulaDoc, can: &CanSize, opts: &PrintOptions) -> Ticket {
     for c in &doc.comments {
         l.push(Line::Text(c.clone()));
     }
-    l.push(Line::Small(doc.origin.clone()));
     if let Some(d) = &opts.date {
         l.push(Line::Small(d.clone()));
     }
-    Ticket { lines: l, paper: opts.paper }
+    Ticket { lines: l, paper: opts.paper, length_mm: opts.length_mm }
 }
 
 fn parts(d: &Display, fractions: bool) -> String {
     if fractions { d.parts_frac() } else { d.parts_str() }
 }
 
+/// Lines of at most `width` characters, broken at spaces, or inside a word that is longer.
 fn wrap(s: &str, width: usize) -> Vec<String> {
     if s.chars().count() <= width {
         return vec![s.to_string()];
     }
     let mut out = Vec::new();
     let mut cur = String::new();
-    for w in s.split_whitespace() {
+    let words = s.split_whitespace().flat_map(|w| {
+        let chars: Vec<char> = w.chars().collect();
+        chars.chunks(width).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>()
+    });
+    for w in words {
         if !cur.is_empty() && cur.chars().count() + 1 + w.chars().count() > width {
             out.push(std::mem::take(&mut cur));
         }
         if !cur.is_empty() {
             cur.push(' ');
         }
-        cur.push_str(w);
+        cur.push_str(&w);
     }
     if !cur.is_empty() || out.is_empty() {
         out.push(cur);
@@ -176,6 +207,19 @@ impl Ticket {
             let n = s.chars().count();
             format!("{}{s}", " ".repeat(w.saturating_sub(n) / 2))
         };
+        // The amount columns are as wide as their longest entry, the colorant gets the rest.
+        let columns = |pick: fn(&Line) -> Option<&String>, least: usize| {
+            self.lines.iter().filter_map(pick).map(|s| s.chars().count() + 1).max().unwrap_or(0).max(least)
+        };
+        let oz_w = columns(|l| if let Line::TableHead(oz, _) | Line::Colorant(_, oz, _) = l { Some(oz) } else { None }, 6);
+        let parts_w = columns(|l| if let Line::TableHead(_, p) | Line::Colorant(_, _, p) = l { Some(p) } else { None }, 11);
+        let row = |code: &str, oz: &str, parts: &str| {
+            let code_w = w.saturating_sub(oz_w + parts_w).max(4);
+            let mut lines = wrap(code, code_w);
+            let last = lines.last_mut().expect("wrap gives a line");
+            *last = format!("{last:<code_w$}{}{}", pad_left(oz, oz_w), pad_left(parts, parts_w));
+            lines
+        };
         let mut out = Vec::new();
         for line in &self.lines {
             match line {
@@ -190,28 +234,26 @@ impl Ticket {
                     }
                 }
                 Line::Rule => out.push("-".repeat(w)),
-                Line::TableHead(oz, parts) => {
-                    out.push(format!("COLORANT{}{}", pad_left(oz, w - 8 - 11), pad_left(parts, 11)))
-                }
-                Line::Colorant(code, oz, parts) => {
-                    let pw = 11;
-                    let cw = w.saturating_sub(6 + pw);
-                    let code: String = code.chars().take(cw).collect();
-                    out.push(format!("{code}{}{}", pad_left(oz, w - code.chars().count() - pw), pad_left(parts, pw)))
-                }
+                Line::TableHead(oz, parts) => out.extend(row("COLORANT", oz, parts)),
+                Line::Colorant(code, oz, parts) => out.extend(row(code, oz, parts)),
                 Line::Swatch(_) => {}
             }
         }
         out.join("\n") + "\n"
     }
 
-    /// A standalone printable HTML page; it opens the print dialog when loaded.
+    /// A standalone printable HTML page; it opens the print dialog when loaded. Only the browser
+    /// knows how tall the text comes out, so the page itself sets its length before printing.
     pub fn to_html(&self, title: &str) -> String {
-        let (page, width) = match self.paper {
-            Paper::Receipt58 => ("58mm auto", "54mm"),
-            Paper::Receipt80 => ("80mm auto", "76mm"),
-            Paper::Sheet => ("auto", "160mm"),
-        };
+        const MARGIN: u32 = 4;
+        // Letter is the shorter of the two sheets.
+        const SHEET_LENGTH: u32 = 279;
+        let page_width = self.paper.width_mm();
+        let sheet = self.paper == Paper::Sheet;
+        let width = if sheet { 160 } else { page_width - 2 * MARGIN };
+        // Without a chosen length a sheet stays the printer's own while the ticket fits on it.
+        let own_size = sheet && self.length_mm.is_none();
+        let length = self.length_mm.unwrap_or(if sheet { SHEET_LENGTH } else { 0 });
         let mut body = String::new();
         let mut in_table = false;
         for line in &self.lines {
@@ -247,8 +289,8 @@ impl Ticket {
             r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>{title}</title>
 <style>
-@page {{ size: {page}; margin: 4mm; }}
-body {{ font: 11pt/1.35 system-ui, sans-serif; width: {width}; margin: 0 auto; color: #000; }}
+@page {{ margin: {MARGIN}mm; }}
+body {{ font: 11pt/1.35 system-ui, sans-serif; width: {width}mm; margin: 0 auto; color: #000; overflow-wrap: anywhere; }}
 .h {{ text-align: center; font-weight: 600; }}
 .t {{ font-size: 15pt; font-weight: 700; margin: 4px 0; }}
 .f span {{ display: inline-block; min-width: 5.5em; color: #444; }}
@@ -261,10 +303,21 @@ th:first-child, td:first-child {{ text-align: left; }}
 td {{ font-size: 13pt; font-weight: 700; text-align: right; padding: 1px 0; }}
 </style></head>
 <body>{body}
-<script>window.addEventListener('load', () => window.print());</script>
+<script>
+window.addEventListener('load', () => {{
+  const mm = 96 / 25.4, needed = Math.ceil(document.body.getBoundingClientRect().height / mm) + {margins} + 1;
+  if (!{own_size} || needed > {length}) {{
+    const page = document.createElement('style');
+    page.textContent = `@page {{ size: {page_width}mm ${{Math.max({length}, needed)}}mm; }}`;
+    document.head.append(page);
+  }}
+  window.print();
+}});
+</script>
 </body></html>
 "#,
-            title = esc(title)
+            title = esc(title),
+            margins = 2 * MARGIN,
         )
     }
 }
@@ -321,5 +374,81 @@ mod tests {
         let h = ticket(&d, &d.formula_can, &PrintOptions { show_swatch: true, ..Default::default() }).to_html("x");
         assert!(h.contains("Sunset &lt;Glow&gt;"));
         assert!(h.contains("#ff8800"));
+    }
+
+    /// The formula of the 18 Dec 2026 print: ColorDesigner data with the library's name in front
+    /// of the product.
+    fn natural_white() -> FormulaDoc {
+        FormulaDoc {
+            color_number: "6000-11".into(),
+            color_name: "Natural White".into(),
+            origin_kind: "xrite-colordesigner".into(),
+            origin: "X-Rite ColorDesigner · SICO".into(),
+            product_name: "SICO FORMULAPRO 863 EVOLUTION INT LTX EGG".into(),
+            series: Some("SICO FORMULAPRO".into()),
+            system_name: "X-Rite".into(),
+            ..doc()
+        }
+    }
+
+    #[test]
+    fn ticket_leaves_out_library_details() {
+        let d = natural_white();
+        for paper in Paper::ALL {
+            let t = ticket(&d, &d.formula_can, &PrintOptions { paper, ..Default::default() });
+            assert!(t.lines.contains(&Line::Field("Product".into(), "863 EVOLUTION INT LTX EGG".into())), "{:?}", t.lines);
+            assert!(t.lines.contains(&Line::Field("Can".into(), "GALLON".into())), "{:?}", t.lines);
+            for out in [t.to_text(), t.to_html("x")] {
+                for gone in ["Series", "System", "X-Rite", "ColorDesigner", "FORMULAPRO", "fl oz"] {
+                    assert!(!out.contains(gone), "{gone} in {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn product_is_the_paint() {
+        for (name, series, printed) in [
+            ("SICO FormulaPro", Some("863 EVOLUTION INT LTX EGG"), "863 EVOLUTION INT LTX EGG"),
+            ("SICO FormulaPro 863 EVOLUTION", Some("SICO FORMULAPRO"), "863 EVOLUTION"),
+            // A series that is part of the paint's name stays in it.
+            ("Signature Int Latex Eggshell", Some("Signature"), "Signature Int Latex Eggshell"),
+            ("SPEEDHIDE", None, "SPEEDHIDE"),
+            ("SICO FORMULAPRO", Some("SICO FORMULAPRO"), "SICO FORMULAPRO"),
+            ("É", Some("SICO FORMULAPRO"), "É"),
+        ] {
+            let d = FormulaDoc { product_name: name.into(), series: series.map(Into::into), ..doc() };
+            assert_eq!(product_line(&d), printed);
+        }
+    }
+
+    #[test]
+    fn long_text_is_wrapped_not_cut() {
+        // A character nothing else on the ticket has.
+        let long = "#".repeat(90);
+        let mut d = doc();
+        d.product_name = long.clone();
+        d.components[0].code = "VERY-LONG-COLORANT-CODE-123".into();
+        d.increment_label = "SHOTS".into();
+        d.increments = 384;
+        for paper in Paper::ALL {
+            let t = ticket(&d, &d.formula_can, &PrintOptions { paper, header: long.clone(), ..Default::default() }).to_text();
+            assert!(t.lines().all(|l| l.chars().count() <= paper.columns()), "{t}");
+            assert_eq!(t.matches('#').count(), 2 * 90, "{t}");
+            let joined: String = t.split_whitespace().collect();
+            assert!(joined.contains("SHOTS(384THS)") && joined.contains("VERY-LONG-COLORANT-CODE-123"), "{t}");
+        }
+    }
+
+    #[test]
+    fn page_is_the_preset_wide_and_at_least_the_chosen_length() {
+        let d = doc();
+        let html = |paper, length_mm| ticket(&d, &d.formula_can, &PrintOptions { paper, length_mm, ..Default::default() }).to_html("x");
+        let h = html(Paper::Receipt58, Some(100));
+        assert!(h.contains("size: 58mm ${Math.max(100, needed)}mm") && h.contains("width: 50mm"), "{h}");
+        assert!(html(Paper::Receipt80, None).contains("size: 80mm ${Math.max(0, needed)}mm"));
+        // Letter / A4 is left to the printer unless the ticket is longer or a length was chosen.
+        assert!(html(Paper::Sheet, None).contains("if (!true || needed > 279)"));
+        assert!(html(Paper::Sheet, Some(150)).contains("if (!false || needed > 150)"));
     }
 }
